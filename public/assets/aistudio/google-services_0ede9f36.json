@@ -1,0 +1,39 @@
+{
+  "project_info": {
+    "project_number": "546453696632",
+    "project_id": "kasirpro-pos-a8570",
+    "storage_bucket": "kasirpro-pos-a8570.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:546453696632:android:259b7e1756a82ab0b33d8d",
+        "android_client_info": {
+          "package_name": "com.example"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "546453696632-00g9hseuo2at81990mqami3j0j65as6h.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCjBpXwy5MViqFxmVSx9aXpnSUgkfxLwFg"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "546453696632-00g9hseuo2at81990mqami3j0j65as6h.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
