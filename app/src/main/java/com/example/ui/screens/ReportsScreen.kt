@@ -46,6 +46,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDateRangePickerState
@@ -268,20 +269,52 @@ fun ReportsScreen(
                         }
                     }
                     item {
+                        val marginLabel = String.format(FormatUtils.localeId, "%.2f%%", summary.grossMarginPercent)
                         GlassCard(highlighted = true, modifier = Modifier.fillMaxWidth()) {
-                            Text(
-                                text = "Laba Bersih",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = TextSecondary
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = FormatUtils.formatRupiah(summary.netProfit),
-                                style = MaterialTheme.typography.headlineMedium,
-                                fontFamily = JetBrainsMono,
-                                color = if (summary.netProfit >= 0) NeonGreen else DangerRed,
-                                fontWeight = FontWeight.Bold
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Laba Bersih",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = TextSecondary
+                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        text = FormatUtils.formatRupiah(summary.netProfit),
+                                        style = MaterialTheme.typography.headlineMedium,
+                                        fontFamily = JetBrainsMono,
+                                        color = if (summary.netProfit >= 0) NeonGreen else DangerRed,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = InfoBlue.copy(alpha = 0.14f),
+                                    border = androidx.compose.foundation.BorderStroke(1.dp, InfoBlue.copy(alpha = 0.4f))
+                                ) {
+                                    Column(
+                                        horizontalAlignment = Alignment.End,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                    ) {
+                                        Text(
+                                            text = "Margin (%)",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = TextSecondary
+                                        )
+                                        Text(
+                                            text = marginLabel,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontFamily = JetBrainsMono,
+                                            color = InfoBlue,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                     if (summary.totalStockSpend > 0.0) {
@@ -389,6 +422,24 @@ fun ReportsScreen(
                                         )
                                     }
                                 }
+                            }
+                            val collectedSum = summary.paymentBreakdown.sumOf { it.amount }
+                            val showPayDiff = kotlin.math.abs(collectedSum - summary.totalRevenue) > 0.5 ||
+                                summary.totalDiscount > 0.5 || summary.totalTax > 0.5
+                            if (showPayDiff) {
+                                Spacer(Modifier.height(8.dp))
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                                Spacer(Modifier.height(6.dp))
+                                val detailParts = buildList {
+                                    add("Uang Masuk: ${FormatUtils.formatRupiah(collectedSum)}")
+                                    if (summary.totalDiscount > 0.5) add("Diskon/Poin: -${FormatUtils.formatRupiah(summary.totalDiscount)}")
+                                    if (summary.totalTax > 0.5) add("PPN: +${FormatUtils.formatRupiah(summary.totalTax)}")
+                                }.joinToString(" • ")
+                                Text(
+                                    text = detailParts,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextSecondary
+                                )
                             }
                         }
                     }

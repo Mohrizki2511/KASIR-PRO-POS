@@ -30,6 +30,7 @@ object LogisticsDocumentPrinter {
         is DocumentPrintTarget.StockTransferDoc -> LogisticsDocumentMapper.mapStockTransfer(target.transfer)
         is DocumentPrintTarget.DcMasterPoDoc -> LogisticsDocumentMapper.mapDcMasterPo(target.masterPo)
         is DocumentPrintTarget.BranchReturnDoc -> LogisticsDocumentMapper.mapBranchReturn(target.branchReturn)
+        is DocumentPrintTarget.BadStockDisposalDoc -> LogisticsDocumentMapper.mapBadStockDisposal(target.entry)
         is DocumentPrintTarget.SupplierInvoiceDoc,
         is DocumentPrintTarget.SupplierReturnDoc -> null
     }
@@ -356,6 +357,8 @@ object LogisticsDocumentPrinter {
               .m-v { color: #0F172A; font-weight: 600; }
               h3 { font-size: 11.5px; color: ${doc.accentHex}; margin: 10px 0 5px; text-transform: uppercase; }
               table.grid { width: 100%; border-collapse: collapse; margin-bottom: 10px; }
+              table.grid thead { display: table-header-group; }
+              table.grid tr { break-inside: avoid; page-break-inside: avoid; }
               table.grid th { background: ${doc.accentHex}; color: #FFF; padding: 6px; font-size: 10px; text-align: left; }
               table.grid td { border: 1px solid #CBD5E1; padding: 5px 6px; font-size: 10px; vertical-align: top; }
               table.grid tr:nth-child(even) td { background: #F8FAFC; }
@@ -364,11 +367,11 @@ object LogisticsDocumentPrinter {
               .ctr { text-align: center !important; }
               .mono { font-family: monospace; }
               .item-sub { font-size: 9px; color: #64748B; margin-top: 2px; }
-              .summary { width: 52%; margin-left: auto; border-collapse: collapse; margin-top: 8px; }
+              .summary { width: 52%; margin-left: auto; border-collapse: collapse; margin-top: 8px; break-inside: avoid; page-break-inside: avoid; }
               .summary td { padding: 5px 8px; border: 1px solid #CBD5E1; font-size: 10.5px; }
               tr.sum-bold td { font-weight: 800; color: ${doc.accentHex}; background: ${doc.softBgHex}; }
-              .notes { margin-top: 10px; padding: 8px; background: #FFFBEB; border: 1px solid #FCD34D; font-size: 10px; }
-              .sigs { display: flex; justify-content: space-between; margin-top: 24px; gap: 16px; }
+              .notes { margin-top: 10px; padding: 8px; background: #FFFBEB; border: 1px solid #FCD34D; font-size: 10px; break-inside: avoid; page-break-inside: avoid; }
+              .sigs { display: flex; justify-content: space-between; margin-top: 24px; gap: 16px; break-inside: avoid; page-break-inside: avoid; }
               .sig-box { flex: 1; text-align: center; }
               .sig-lbl { font-size: 10px; color: #475569; margin-bottom: 36px; }
               .sig-line { font-size: 10px; color: #0F172A; font-weight: 600; }
@@ -399,19 +402,84 @@ object LogisticsDocumentPrinter {
         val pageWidth = 595
         val pageHeight = 842
         val margin = 36f
-        val contentWidth = pageWidth - margin * 2
+        val contentWidth = pageWidth - margin * 2 // 523f
         val bottomLimit = pageHeight - 44f
         val accent = Color.parseColor(doc.accentHex)
+        val softBg = Color.parseColor(doc.softBgHex)
+        val storeName = settings.storeName.ifBlank { "KasirPro POS" }
+        val printedAt = FormatUtils.formatDateTimeDisplay(FormatUtils.nowIsoString())
 
-        val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = accent; textSize = 14f; typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD) }
-        val docPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0F172A"); textSize = 11.5f; typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD) }
-        val bodyPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#1E293B"); textSize = 9f }
-        val boldPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0F172A"); textSize = 9f; typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD) }
-        val mutedPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#475569"); textSize = 8.5f }
-        val monoPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0F172A"); textSize = 8.5f; typeface = Typeface.MONOSPACE }
-        val accentLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accent; strokeWidth = 1.6f }
-        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#CBD5E1"); style = Paint.Style.STROKE; strokeWidth = 0.7f }
-        val bgSoftPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor(doc.softBgHex); style = Paint.Style.FILL }
+        val storeTitlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = accent; textSize = 14.5f; typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val docCatPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A"); textSize = 9.5f; typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val docNoPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = accent; textSize = 11.5f; typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        }
+        val badgeTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = accent; textSize = 7.5f; typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val sectionTitlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = accent; textSize = 9.2f; typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val thPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE; textSize = 8f; typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val metaKeyPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#475569"); textSize = 8.2f; typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val metaValPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A"); textSize = 8.2f; typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val cellPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A"); textSize = 7.8f
+        }
+        val cellBoldPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A"); textSize = 7.8f; typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val cellSubPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#64748B"); textSize = 7f
+        }
+        val cellMonoPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A"); textSize = 7.6f; typeface = Typeface.MONOSPACE
+        }
+        val sumBoldPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = accent; textSize = 8.3f; typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val sumBoldMonoPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = accent; textSize = 8.1f; typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        }
+        val mutedPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#475569"); textSize = 7.8f
+        }
+        val notePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A"); textSize = 8f
+        }
+        val sigLinePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A"); textSize = 8f; typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+
+        val accentFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accent; style = Paint.Style.FILL }
+        val accentStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accent; style = Paint.Style.STROKE; strokeWidth = 0.8f }
+        val accentLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accent; strokeWidth = 1.8f }
+        val softFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = softBg; style = Paint.Style.FILL }
+        val zebraFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#F8FAFC"); style = Paint.Style.FILL }
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#CBD5E1"); style = Paint.Style.STROKE; strokeWidth = 0.65f }
+        val metaRowLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#E2E8F0"); style = Paint.Style.STROKE; strokeWidth = 0.6f }
+        val noteBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FFFBEB"); style = Paint.Style.FILL }
+        val noteBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FCD34D"); style = Paint.Style.STROKE; strokeWidth = 0.8f }
+
+        // 7-column layout matching buildA4Html (sum = 523f == contentWidth)
+        val colWidths = floatArrayOf(24f, 76f, 175f, 38f, 42f, 82f, 86f)
+        val colLefts = FloatArray(colWidths.size).apply {
+            var x = margin
+            for (i in indices) {
+                this[i] = x
+                x += colWidths[i]
+            }
+        }
 
         val pdf = PdfDocument()
         var pageNum = 0
@@ -419,13 +487,27 @@ object LogisticsDocumentPrinter {
         var canvas: Canvas? = null
         var y = margin
 
+        fun drawRightText(c: Canvas, text: String, rightX: Float, baselineY: Float, paint: TextPaint) {
+            c.drawText(text, rightX - paint.measureText(text), baselineY, paint)
+        }
+
+        fun drawCenterText(c: Canvas, text: String, centerX: Float, baselineY: Float, paint: TextPaint) {
+            c.drawText(text, centerX - paint.measureText(text) / 2f, baselineY, paint)
+        }
+
+        fun makeLayout(text: String, paint: TextPaint, widthPx: Int, align: Layout.Alignment = Layout.Alignment.ALIGN_NORMAL): StaticLayout {
+            return StaticLayout.Builder.obtain(text, 0, text.length, paint, widthPx.coerceAtLeast(16))
+                .setAlignment(align)
+                .setLineSpacing(1.2f, 1f)
+                .build()
+        }
+
         fun finishPage() {
             val p = page ?: return
             val c = canvas ?: return
             c.drawLine(margin, pageHeight - 30f, pageWidth - margin, pageHeight - 30f, borderPaint)
-            c.drawText("${settings.storeName.ifBlank { "KasirPro POS" }} • ${doc.docNumber}", margin, pageHeight - 17f, mutedPaint)
-            val right = "Hal. $pageNum • ${FormatUtils.formatDateTimeDisplay(FormatUtils.nowIsoString())}"
-            c.drawText(right, pageWidth - margin - mutedPaint.measureText(right), pageHeight - 17f, mutedPaint)
+            c.drawText("$storeName • ${doc.docNumber}", margin, pageHeight - 17f, mutedPaint)
+            drawRightText(c, "Hal. $pageNum • $printedAt", pageWidth - margin, pageHeight - 17f, mutedPaint)
             pdf.finishPage(p)
             page = null
             canvas = null
@@ -439,90 +521,258 @@ object LogisticsDocumentPrinter {
             y = margin
         }
 
-        fun ensureSpace(h: Float) {
-            if (y + h > bottomLimit) startPage()
+        fun ensureSpace(h: Float): Boolean {
+            if (y + h > bottomLimit) {
+                startPage()
+                return true
+            }
+            return false
         }
 
-        fun drawWrappedLine(left: String, right: String, lPaint: TextPaint, rPaint: TextPaint) {
-            val rW = if (right.isBlank()) 0f else rPaint.measureText(right) + 12f
-            val lMax = (contentWidth - rW).toInt().coerceAtLeast(140)
-            val layout = StaticLayout.Builder.obtain(left, 0, left.length, lPaint, lMax).build()
-            val h = maxOf(layout.height.toFloat(), rPaint.textSize + 4f) + 5f
-            ensureSpace(h)
-            val c = canvas!!
-            c.save()
-            c.translate(margin, y)
-            layout.draw(c)
-            c.restore()
-            if (right.isNotBlank()) {
-                c.drawText(right, pageWidth - margin - rPaint.measureText(right), y + 10f, rPaint)
+        fun drawItemsTableHeader() {
+            val c = canvas ?: return
+            val headerH = 19f
+            c.drawRect(margin, y, margin + contentWidth, y + headerH, accentFillPaint)
+            val headers = arrayOf(
+                "No",
+                "SKU",
+                "Nama Barang",
+                doc.itemQtyHeader,
+                "Satuan",
+                doc.itemPriceHeader,
+                doc.itemSubtotalHeader
+            )
+            val baseY = y + 12.5f
+            for (i in headers.indices) {
+                val left = colLefts[i]
+                val w = colWidths[i]
+                when (i) {
+                    0, 4 -> drawCenterText(c, headers[i], left + w / 2f, baseY, thPaint)
+                    3, 5, 6 -> drawRightText(c, headers[i], left + w - 4f, baseY, thPaint)
+                    else -> c.drawText(headers[i], left + 4f, baseY, thPaint)
+                }
             }
-            y += h
+            y += headerH
         }
 
         startPage()
-        val c0 = canvas!!
-        c0.drawText(settings.storeName.ifBlank { "KasirPro POS" }, margin, y + 12f, titlePaint)
-        c0.drawText(doc.docNumber, pageWidth - margin - titlePaint.measureText(doc.docNumber), y + 12f, titlePaint)
-        y += 18f
-        c0.drawText(doc.categoryTitle, margin, y + 10f, docPaint)
-        c0.drawText(doc.badgeText, pageWidth - margin - boldPaint.measureText(doc.badgeText), y + 10f, boldPaint)
-        y += 16f
-        c0.drawLine(margin, y, pageWidth - margin, y, accentLinePaint)
-        y += 10f
 
-        doc.metaRows.forEach { (k, v) -> drawWrappedLine(k, v, mutedPaint, bodyPaint) }
-        y += 6f
+        // 1. HEADER (.hdr)
+        run {
+            val c = canvas!!
+            val leftMaxW = (contentWidth * 0.48f).toInt()
+            var leftY = y
+            val storeLayout = makeLayout(storeName, storeTitlePaint, leftMaxW)
+            c.save(); c.translate(margin, leftY); storeLayout.draw(c); c.restore()
+            leftY += storeLayout.height + 2f
+            if (settings.storeAddress.isNotBlank()) {
+                val addrLayout = makeLayout(settings.storeAddress, mutedPaint, leftMaxW)
+                c.save(); c.translate(margin, leftY); addrLayout.draw(c); c.restore()
+                leftY += addrLayout.height + 1.5f
+            }
+            if (settings.storePhone.isNotBlank()) {
+                val phoneTxt = "Telp: ${settings.storePhone}"
+                c.drawText(phoneTxt, margin, leftY - mutedPaint.ascent(), mutedPaint)
+                leftY += mutedPaint.textSize + 3f
+            }
 
+            val rightX = margin + contentWidth
+            var rightY = y
+            val catLayout = makeLayout(doc.categoryTitle, docCatPaint, (contentWidth * 0.50f).toInt(), Layout.Alignment.ALIGN_OPPOSITE)
+            c.save(); c.translate(rightX - catLayout.width, rightY); catLayout.draw(c); c.restore()
+            rightY += catLayout.height + 2f
+            drawRightText(c, doc.docNumber, rightX, rightY - docNoPaint.ascent(), docNoPaint)
+            rightY += docNoPaint.textSize + 5f
+
+            if (doc.badgeText.isNotBlank()) {
+                val padX = 7f
+                val badgeH = 14f
+                val badgeW = badgeTextPaint.measureText(doc.badgeText) + padX * 2
+                val badgeLeft = rightX - badgeW
+                c.drawRoundRect(badgeLeft, rightY, rightX, rightY + badgeH, 3f, 3f, softFillPaint)
+                c.drawRoundRect(badgeLeft, rightY, rightX, rightY + badgeH, 3f, 3f, accentStrokePaint)
+                drawCenterText(c, doc.badgeText, badgeLeft + badgeW / 2f, rightY + 9.8f, badgeTextPaint)
+                rightY += badgeH + 2f
+            }
+
+            y = maxOf(leftY, rightY) + 7f
+            c.drawLine(margin, y, rightX, y, accentLinePaint)
+            y += 10f
+        }
+
+        // 2. METADATA TABLE (.meta)
+        if (doc.metaRows.isNotEmpty()) {
+            val keyW = contentWidth * 0.32f
+            val valW = contentWidth - keyW
+            val metaLayouts = doc.metaRows.map { (k, v) ->
+                val kl = makeLayout(k, metaKeyPaint, (keyW - 14f).toInt())
+                val vl = makeLayout(v, metaValPaint, (valW - 14f).toInt())
+                val rowH = maxOf(kl.height, vl.height) + 7.5f
+                Triple(kl, vl, rowH)
+            }
+            val totalMetaH = metaLayouts.sumOf { it.third.toDouble() }.toFloat()
+            ensureSpace(totalMetaH.coerceAtMost(bottomLimit - margin))
+            val boxTop = y
+            val c = canvas!!
+            c.drawRect(margin, boxTop, margin + contentWidth, boxTop + totalMetaH, zebraFillPaint)
+            var rowY = boxTop
+            metaLayouts.forEachIndexed { idx, (kl, vl, rowH) ->
+                c.save(); c.translate(margin + 7f, rowY + (rowH - kl.height) / 2f); kl.draw(c); c.restore()
+                c.save(); c.translate(margin + keyW + 7f, rowY + (rowH - vl.height) / 2f); vl.draw(c); c.restore()
+                rowY += rowH
+                if (idx < metaLayouts.lastIndex) {
+                    c.drawLine(margin, rowY, margin + contentWidth, rowY, metaRowLinePaint)
+                }
+            }
+            c.drawRect(margin, boxTop, margin + contentWidth, rowY, borderPaint)
+            y = rowY + 10f
+        }
+
+        // 3. KEY-VALUE SECTIONS (.sections - e.g. Laporan EOD / SOD)
         doc.sections.forEach { (secTitle, rows) ->
-            ensureSpace(22f)
-            canvas!!.drawRect(margin, y, pageWidth - margin, y + 18f, bgSoftPaint)
-            canvas!!.drawText(secTitle.uppercase(), margin + 6f, y + 12.5f, boldPaint)
-            y += 22f
-            rows.forEach { r ->
-                drawWrappedLine(r.label, r.value, if (r.isBold) boldPaint else bodyPaint, if (r.isBold) boldPaint else monoPaint)
+            ensureSpace(34f)
+            canvas!!.drawText(secTitle.uppercase(), margin, y + 9f, sectionTitlePaint)
+            y += 13f
+            val valColW = contentWidth * 0.36f
+            val lblColW = contentWidth - valColW
+            rows.forEachIndexed { idx, r ->
+                val lp = if (r.isBold) cellBoldPaint else cellPaint
+                val rp = if (r.isBold) sumBoldMonoPaint else cellMonoPaint
+                val ll = makeLayout(r.label, lp, (lblColW - 12f).toInt())
+                val rl = makeLayout(r.value, rp, (valColW - 12f).toInt(), Layout.Alignment.ALIGN_OPPOSITE)
+                val rowH = maxOf(ll.height, rl.height) + 7.5f
+                ensureSpace(rowH)
+                val c = canvas!!
+                when {
+                    r.isBold -> c.drawRect(margin, y, margin + contentWidth, y + rowH, softFillPaint)
+                    idx % 2 == 1 -> c.drawRect(margin, y, margin + contentWidth, y + rowH, zebraFillPaint)
+                }
+                c.drawRect(margin, y, margin + lblColW, y + rowH, borderPaint)
+                c.drawRect(margin + lblColW, y, margin + contentWidth, y + rowH, borderPaint)
+                c.save(); c.translate(margin + 6f, y + (rowH - ll.height) / 2f); ll.draw(c); c.restore()
+                c.save(); c.translate(margin + lblColW + 6f, y + (rowH - rl.height) / 2f); rl.draw(c); c.restore()
+                y += rowH
             }
-            y += 4f
+            y += 9f
         }
 
+        // 4. ITEMS TABLE (.grid - 7 bordered columns, matching buildA4Html)
         if (doc.items.isNotEmpty()) {
-            ensureSpace(24f)
-            canvas!!.drawRect(margin, y, pageWidth - margin, y + 18f, bgSoftPaint)
-            canvas!!.drawText(doc.itemsTitle.uppercase(), margin + 6f, y + 12.5f, boldPaint)
-            y += 22f
+            ensureSpace(46f)
+            canvas!!.drawText(doc.itemsTitle.uppercase(), margin, y + 9f, sectionTitlePaint)
+            y += 13f
+            drawItemsTableHeader()
+
             doc.items.forEachIndexed { idx, item ->
-                val skuTxt = if (item.sku.isNotBlank()) "[${item.sku}] " else ""
-                val left = "${idx + 1}. $skuTxt${item.title}" + if (item.subtitle.isNotBlank()) "\n   ${item.subtitle}" else ""
-                val right = "${item.qtyText} ${item.unit} x ${item.unitPriceText} = ${item.subtotalText}".trim()
-                drawWrappedLine(left, right, bodyPaint, monoPaint)
-                canvas!!.drawLine(margin, y - 2f, pageWidth - margin, y - 2f, borderPaint)
+                val skuLayout = makeLayout(item.sku, cellMonoPaint, (colWidths[1] - 8f).toInt())
+                val nameLayout = makeLayout(item.title, cellBoldPaint, (colWidths[2] - 8f).toInt())
+                val subLayout = if (item.subtitle.isNotBlank()) {
+                    makeLayout(item.subtitle, cellSubPaint, (colWidths[2] - 8f).toInt())
+                } else null
+                val nameBlockH = nameLayout.height + (subLayout?.let { it.height + 1.5f } ?: 0f)
+                val rowH = maxOf(15.5f, maxOf(skuLayout.height.toFloat(), nameBlockH) + 6f)
+
+                if (ensureSpace(rowH)) {
+                    drawItemsTableHeader()
+                }
+                val c = canvas!!
+                if (idx % 2 == 1) {
+                    c.drawRect(margin, y, margin + contentWidth, y + rowH, zebraFillPaint)
+                }
+                // Cell borders
+                for (i in colWidths.indices) {
+                    val left = colLefts[i]
+                    c.drawRect(left, y, left + colWidths[i], y + rowH, borderPaint)
+                }
+                val midBaseline = y + (rowH + cellPaint.textSize) / 2f - 1.5f
+
+                // Col 0: No
+                drawCenterText(c, "${idx + 1}", colLefts[0] + colWidths[0] / 2f, midBaseline, cellPaint)
+                // Col 1: SKU
+                c.save(); c.translate(colLefts[1] + 4f, y + (rowH - skuLayout.height) / 2f); skuLayout.draw(c); c.restore()
+                // Col 2: Nama Barang + subtitle
+                val nameTop = y + (rowH - nameBlockH) / 2f
+                c.save(); c.translate(colLefts[2] + 4f, nameTop); nameLayout.draw(c); c.restore()
+                if (subLayout != null) {
+                    c.save(); c.translate(colLefts[2] + 4f, nameTop + nameLayout.height + 1.5f); subLayout.draw(c); c.restore()
+                }
+                // Col 3: Qty
+                drawRightText(c, item.qtyText, colLefts[3] + colWidths[3] - 4f, midBaseline, cellPaint)
+                // Col 4: Satuan
+                drawCenterText(c, item.unit, colLefts[4] + colWidths[4] / 2f, midBaseline, cellPaint)
+                // Col 5: Harga / HPP
+                drawRightText(c, item.unitPriceText, colLefts[5] + colWidths[5] - 4f, midBaseline, cellMonoPaint)
+                // Col 6: Subtotal
+                drawRightText(c, item.subtotalText, colLefts[6] + colWidths[6] - 4f, midBaseline, cellMonoPaint)
+
+                y += rowH
             }
-            y += 6f
+            y += 8f
         }
 
+        // 5. SUMMARY TABLE (.summary - right-aligned 52%, keep-together!)
         if (doc.summaryRows.isNotEmpty()) {
-            ensureSpace(24f)
-            canvas!!.drawRect(margin, y, pageWidth - margin, y + 18f, bgSoftPaint)
-            canvas!!.drawText("RINGKASAN", margin + 6f, y + 12.5f, boldPaint)
-            y += 22f
-            doc.summaryRows.forEach { r ->
-                drawWrappedLine(r.label, r.value, if (r.isBold) boldPaint else bodyPaint, if (r.isBold) boldPaint else monoPaint)
+            val sumW = contentWidth * 0.52f
+            val sumLeft = margin + contentWidth - sumW
+            val sumLblW = sumW * 0.50f
+            val sumValW = sumW - sumLblW
+            val preparedSum = doc.summaryRows.map { r ->
+                val lp = if (r.isBold) sumBoldPaint else cellPaint
+                val rp = if (r.isBold) sumBoldMonoPaint else cellMonoPaint
+                val ll = makeLayout(r.label, lp, (sumLblW - 12f).toInt())
+                val rl = makeLayout(r.value, rp, (sumValW - 12f).toInt(), Layout.Alignment.ALIGN_OPPOSITE)
+                val rowH = maxOf(17f, maxOf(ll.height, rl.height) + 7f)
+                Triple(r, ll to rl, rowH)
             }
+            val totalSumH = preparedSum.sumOf { it.third.toDouble() }.toFloat()
+            ensureSpace(totalSumH + 4f)
+            val c = canvas!!
+            preparedSum.forEach { (r, layouts, rowH) ->
+                val (ll, rl) = layouts
+                if (r.isBold) {
+                    c.drawRect(sumLeft, y, sumLeft + sumW, y + rowH, softFillPaint)
+                }
+                c.drawRect(sumLeft, y, sumLeft + sumLblW, y + rowH, borderPaint)
+                c.drawRect(sumLeft + sumLblW, y, sumLeft + sumW, y + rowH, borderPaint)
+                c.save(); c.translate(sumLeft + 6f, y + (rowH - ll.height) / 2f); ll.draw(c); c.restore()
+                c.save(); c.translate(sumLeft + sumLblW + 6f, y + (rowH - rl.height) / 2f); rl.draw(c); c.restore()
+                y += rowH
+            }
+            y += 10f
         }
 
-        if (doc.notes.isNotBlank()) {
-            y += 6f
-            drawWrappedLine("Catatan: ${doc.notes}", "", mutedPaint, mutedPaint)
+        // 6. NOTES BOX (.notes - amber banner)
+        val noteLayout = if (doc.notes.isNotBlank()) {
+            makeLayout("Catatan: ${doc.notes}", notePaint, (contentWidth - 16f).toInt())
+        } else null
+        val noteBoxH = noteLayout?.let { it.height + 12f } ?: 0f
+        val sigBlockH = if (doc.signatures.isNotEmpty()) 64f else 0f
+
+        // Keep notes + signatures together when they fit comfortably on one page
+        if (noteBoxH > 0f && sigBlockH > 0f && noteBoxH + sigBlockH + 18f <= bottomLimit - margin) {
+            ensureSpace(noteBoxH + sigBlockH + 18f)
         }
 
-        ensureSpace(58f)
-        y += 18f
-        val sigW = contentWidth / doc.signatures.size.coerceAtLeast(1)
-        doc.signatures.forEachIndexed { idx, label ->
-            val cx = margin + sigW * idx + sigW / 2f
-            canvas!!.drawText(label, cx - mutedPaint.measureText(label) / 2f, y, mutedPaint)
-            val lineTxt = "(______________)"
-            canvas!!.drawText(lineTxt, cx - mutedPaint.measureText(lineTxt) / 2f, y + 36f, mutedPaint)
+        if (noteLayout != null) {
+            ensureSpace(noteBoxH + 4f)
+            val c = canvas!!
+            c.drawRect(margin, y, margin + contentWidth, y + noteBoxH, noteBgPaint)
+            c.drawRect(margin, y, margin + contentWidth, y + noteBoxH, noteBorderPaint)
+            c.save(); c.translate(margin + 8f, y + 6f); noteLayout.draw(c); c.restore()
+            y += noteBoxH + 10f
+        }
+
+        // 7. SIGNATURES (.sigs)
+        if (doc.signatures.isNotEmpty()) {
+            ensureSpace(sigBlockH)
+            y += 14f
+            val c = canvas!!
+            val sigW = contentWidth / doc.signatures.size.coerceAtLeast(1)
+            doc.signatures.forEachIndexed { idx, label ->
+                val cx = margin + sigW * idx + sigW / 2f
+                drawCenterText(c, label, cx, y, mutedPaint)
+                drawCenterText(c, "( ________________ )", cx, y + 38f, sigLinePaint)
+            }
         }
 
         finishPage()

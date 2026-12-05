@@ -1184,7 +1184,9 @@ internal fun buildDailyStockMutations(
     val grouped = logs
         .filter { it.productId.isNotBlank() || it.productName.isNotBlank() }
         .groupBy { log ->
-            val dateKey = FormatUtils.toApiDateKey(log.createdAt).ifBlank { "-" }
+            val dateKey = log.businessDate.trim()
+                .ifBlank { FormatUtils.toApiDateKey(log.createdAt) }
+                .ifBlank { "-" }
             val prodKey = log.productId.ifBlank { log.productName }
             dateKey to prodKey
         }

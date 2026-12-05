@@ -53,6 +53,7 @@ import com.example.ui.theme.NeonGreenBorder
 import com.example.ui.theme.NeonGreenDim
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import com.example.ui.theme.WarningAmber
 import com.example.util.DocumentPrintTarget
 import com.example.util.LogisticsDocumentMapper
 import com.example.util.LogisticsDocumentPrinter
@@ -227,6 +228,21 @@ private fun DocumentTargetPreviewCard(target: DocumentPrintTarget) {
                 StoreDayMetricRow("Supplier", target.supplierReturn.supplierName.ifBlank { target.supplierReturn.supplierId })
                 StoreDayMetricRow("Total Qty", "${target.supplierReturn.totalQty} unit")
                 StoreDayMetricRow("Total Nilai", com.example.util.FormatUtils.formatRupiah(target.supplierReturn.totalAmount), valueColor = NeonGreen, bold = true)
+            }
+            is DocumentPrintTarget.BadStockDisposalDoc -> {
+                val isClaim = target.entry.status.equals("CLAIMED_SUPPLIER", ignoreCase = true)
+                Text(
+                    text = if (isClaim) "BUKTI KLAIM BAD STOCK SUPPLIER" else "BERITA ACARA PEMUSNAHAN BAD STOCK",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (isClaim) InfoBlue else WarningAmber,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(Modifier.height(4.dp))
+                StoreDayMetricRow("No. Dokumen", target.entry.id, bold = true)
+                StoreDayMetricRow("Produk", target.entry.productName)
+                StoreDayMetricRow("Asal Cabang", "${target.entry.sourceBranchName} (${target.entry.returnCode})")
+                StoreDayMetricRow("Qty", "${target.entry.qty} ${target.entry.unit}", bold = true)
+                StoreDayMetricRow("Nilai HPP", com.example.util.FormatUtils.formatRupiah(target.entry.totalLossCost), valueColor = WarningAmber, bold = true)
             }
         }
     }

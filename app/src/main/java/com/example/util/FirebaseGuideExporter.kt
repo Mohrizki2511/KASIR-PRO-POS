@@ -499,27 +499,39 @@ object FirebaseGuideExporter {
                 "    function userPath() {\n" +
                 "      return /databases/$(database)/documents/users/$(usernameKey());\n" +
                 "    }\n" +
+                "    function userData() {\n" +
+                "      return get(userPath()).data;\n" +
+                "    }\n" +
                 "    function isActiveUser() {\n" +
                 "      return isSignedIn()\n" +
                 "        && exists(userPath())\n" +
-                "        && get(userPath()).data.get('isActive', 'FALSE') == 'TRUE'\n" +
-                "        && get(userPath()).data.get('isDeleted', 'FALSE') != 'TRUE';\n" +
+                "        && userData().get('isActive', 'FALSE') == 'TRUE'\n" +
+                "        && userData().get('isDeleted', 'FALSE') != 'TRUE';\n" +
                 "    }\n" +
-    "    function isOwner() {\n" +
-                "      return isActiveUser() && get(userPath()).data.get('role', '') == 'owner';\n" +
+                "    function isOwner() {\n" +
+                "      return isActiveUser() && userData().get('role', '') == 'owner';\n" +
                 "    }\n" +
                 "    function isDcManager() {\n" +
-                "      return isActiveUser() && get(userPath()).data.get('role', '') in ['owner', 'admin_dc'];\n" +
+                "      return isActiveUser() && userData().get('role', '') in ['owner', 'admin_dc'];\n" +
                 "    }\n" +
                 "    function isAdmin() {\n" +
-                "      return isActiveUser() && get(userPath()).data.get('role', '') in ['owner', 'admin_dc', 'admin'];\n" +
+                "      return isActiveUser() && userData().get('role', '') in ['owner', 'admin_dc', 'admin'];\n" +
+                "    }\n" +
+                "    function userBranchId() {\n" +
+                "      return userData().get('branchId', '');\n" +
+                "    }\n" +
+                "    function sameBranch(bid) {\n" +
+                "      return isDcManager() || bid == '' || bid == userBranchId();\n" +
+                "    }\n" +
+                "    function isBranchScopedRole(role) {\n" +
+                "      return role in ['kasir', 'admin'];\n" +
                 "    }\n" +
                 "    match /branches/{branchId} {\n" +
                 "      allow read: if isActiveUser();\n" +
                 "      allow create, delete: if isOwner();\n" +
                 "      allow update: if isOwner() || (\n" +
                 "        isAdmin()\n" +
-                "        && get(userPath()).data.get('branchId', '') == branchId\n" +
+                "        && userBranchId() == branchId\n" +
                 "        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([\n" +
                 "          'name', 'address', 'phone', 'receiptFooter', 'taxPercent', 'activeBusinessDate', 'updatedAt'\n" +
                 "        ])\n" +
@@ -530,13 +542,32 @@ object FirebaseGuideExporter {
                 "      allow write: if isOwner();\n" +
                 "    }\n" +
                 "    match /users/{userId} {\n" +
-                "      allow get: if isSignedIn() && (userId == usernameKey() || isAdmin());\n" +
+                "      allow get: if isSignedIn() && (\n" +
+                "        userId == usernameKey()\n" +
+                "        || isOwner()\n" +
+                "        || (isAdmin() && sameBranch(resource.data.get('branchId', '')))\n" +
+                "      );\n" +
                 "      allow list: if isAdmin();\n" +
-                "      allow create, delete: if isAdmin();\n" +
-                "      allow update: if isAdmin() || (\n" +
+                "      allow create: if isOwner() || (\n" +
+                "        isAdmin()\n" +
+                "        && isBranchScopedRole(request.resource.data.get('role', ''))\n" +
+                "        && sameBranch(request.resource.data.get('branchId', ''))\n" +
+                "      );\n" +
+                "      allow update: if isOwner() || (\n" +
+                "        isAdmin()\n" +
+                "        && isBranchScopedRole(resource.data.get('role', ''))\n" +
+                "        && isBranchScopedRole(request.resource.data.get('role', ''))\n" +
+                "        && sameBranch(resource.data.get('branchId', ''))\n" +
+                "        && sameBranch(request.resource.data.get('branchId', ''))\n" +
+                "      ) || (\n" +
                 "        isActiveUser()\n" +
                 "        && userId == usernameKey()\n" +
                 "        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['updatedAt'])\n" +
+                "      );\n" +
+                "      allow delete: if isOwner() || (\n" +
+                "        isAdmin()\n" +
+                "        && isBranchScopedRole(resource.data.get('role', ''))\n" +
+                "        && sameBranch(resource.data.get('branchId', ''))\n" +
                 "      );\n" +
                 "    }\n" +
                 "    match /store_settings/{docId} {\n" +
@@ -556,9 +587,21 @@ object FirebaseGuideExporter {
                 "    }\n" +
                 "    match /branch_stocks/{stockDocId} {\n" +
                 "      allow read: if isActiveUser();\n" +
-                "      allow create, delete: if isAdmin();\n" +
-                "      allow update: if isAdmin() || (\n" +
+                "      allow create: if isAdmin() && sameBranch(request.resource.data.get('branchId', ''));\n" +
+                "      allow delete: if isDcManager();\n" +
+                "      allow update: if isDcManager() || (\n" +
+                "        isAdmin()\n" +
+                "        && sameBranch(resource.data.get('branchId', ''))\n" +
+                "        && sameBranch(request.resource.data.get('branchId', ''))\n" +
+                "      ) || (\n" +
+                "        isAdmin()\n" +
+                "        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['stock', 'updatedAt'])\n" +
+                "        && resource.data.stock is number\n" +
+                "        && request.resource.data.stock is number\n" +
+                "        && request.resource.data.stock <= resource.data.stock\n" +
+                "      ) || (\n" +
                 "        isActiveUser()\n" +
+                "        && sameBranch(resource.data.get('branchId', ''))\n" +
                 "        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['stock', 'updatedAt'])\n" +
                 "        && resource.data.stock is number\n" +
                 "        && request.resource.data.stock is number\n" +
@@ -575,56 +618,77 @@ object FirebaseGuideExporter {
                 "    }\n" +
                 "    match /transactions/{trxId} {\n" +
                 "      allow read: if isActiveUser();\n" +
-                "      allow create: if isAdmin() || (\n" +
+                "      allow create: if (\n" +
+                "        isAdmin()\n" +
+                "        && sameBranch(request.resource.data.get('branchId', ''))\n" +
+                "      ) || (\n" +
                 "        isActiveUser()\n" +
+                "        && sameBranch(request.resource.data.get('branchId', ''))\n" +
                 "        && request.resource.data.get('status', '') == 'COMPLETED'\n" +
                 "        && request.resource.data.get('isDeleted', 'FALSE') != 'TRUE'\n" +
                 "      );\n" +
-                "      allow update, delete: if isAdmin();\n" +
+                "      allow update: if isAdmin() && sameBranch(resource.data.get('branchId', '')) && sameBranch(request.resource.data.get('branchId', ''));\n" +
+                "      allow delete: if isOwner();\n" +
                 "    }\n" +
                 "    match /stock_logs/{logId} {\n" +
                 "      allow read: if isActiveUser();\n" +
-                "      allow create: if isAdmin() || (\n" +
+                "      allow create: if (\n" +
+                "        isAdmin()\n" +
+                "        && (sameBranch(request.resource.data.get('branchId', '')) || request.resource.data.get('type', '') == 'BL_DC_OUT')\n" +
+                "      ) || (\n" +
                 "        isActiveUser()\n" +
+                "        && sameBranch(request.resource.data.get('branchId', ''))\n" +
                 "        && request.resource.data.get('type', '') == 'SALE'\n" +
                 "        && request.resource.data.get('isDeleted', 'FALSE') != 'TRUE'\n" +
                 "      );\n" +
-                "      allow update, delete: if isAdmin();\n" +
+                "      allow update, delete: if isOwner();\n" +
                 "    }\n" +
                 "    match /shifts/{shiftId} {\n" +
                 "      allow read: if isActiveUser();\n" +
-                "      allow create: if isAdmin() || (\n" +
+                "      allow create: if (\n" +
+                "        isAdmin() && sameBranch(request.resource.data.get('branchId', ''))\n" +
+                "      ) || (\n" +
                 "        isActiveUser()\n" +
+                "        && sameBranch(request.resource.data.get('branchId', ''))\n" +
                 "        && request.resource.data.get('cashierUsername', '') == usernameKey()\n" +
                 "        && request.resource.data.get('status', '') == 'OPEN'\n" +
                 "        && request.resource.data.get('isDeleted', 'FALSE') != 'TRUE'\n" +
                 "      );\n" +
-                "      allow update: if isAdmin() || (\n" +
+                "      allow update: if (\n" +
+                "        isAdmin() && sameBranch(resource.data.get('branchId', '')) && sameBranch(request.resource.data.get('branchId', ''))\n" +
+                "      ) || (\n" +
                 "        isActiveUser()\n" +
+                "        && sameBranch(resource.data.get('branchId', ''))\n" +
                 "        && resource.data.get('cashierUsername', '') == usernameKey()\n" +
                 "        && resource.data.get('status', '') == 'OPEN'\n" +
                 "        && request.resource.data.get('isDeleted', 'FALSE') != 'TRUE'\n" +
                 "      );\n" +
-                "      allow delete: if isAdmin();\n" +
+                "      allow delete: if isOwner();\n" +
                 "    }\n" +
                 "    match /expenses/{expenseId} {\n" +
                 "      allow read: if isActiveUser();\n" +
-                "      allow create, update: if isAdmin() || (\n" +
-                "        isActiveUser()\n" +
-                "        && request.resource.data.get('isDeleted', 'FALSE') != 'TRUE'\n" +
+                "      allow create: if isActiveUser() && sameBranch(request.resource.data.get('branchId', '')) && (\n" +
+                "        isAdmin() || request.resource.data.get('isDeleted', 'FALSE') != 'TRUE'\n" +
                 "      );\n" +
-                "      allow delete: if isAdmin();\n" +
+                "      allow update: if isActiveUser() && sameBranch(resource.data.get('branchId', '')) && sameBranch(request.resource.data.get('branchId', '')) && (\n" +
+                "        isAdmin() || request.resource.data.get('isDeleted', 'FALSE') != 'TRUE'\n" +
+                "      );\n" +
+                "      allow delete: if isAdmin() && sameBranch(resource.data.get('branchId', ''));\n" +
                 "    }\n" +
                 "    match /suppliers/{supplierId} {\n" +
                 "      allow read: if isAdmin();\n" +
                 "      allow create, update, delete: if isDcManager();\n" +
                 "    }\n" +
                 "    match /supplier_invoices/{invoiceId} {\n" +
-                "      allow read, create, update: if isAdmin();\n" +
+                "      allow read: if isAdmin();\n" +
+                "      allow create: if isAdmin() && sameBranch(request.resource.data.get('branchId', ''));\n" +
+                "      allow update: if isAdmin() && sameBranch(resource.data.get('branchId', '')) && sameBranch(request.resource.data.get('branchId', ''));\n" +
                 "      allow delete: if isOwner();\n" +
                 "    }\n" +
                 "    match /supplier_returns/{returnId} {\n" +
-                "      allow read, create, update: if isAdmin();\n" +
+                "      allow read: if isAdmin();\n" +
+                "      allow create: if isAdmin() && sameBranch(request.resource.data.get('branchId', ''));\n" +
+                "      allow update: if isAdmin() && sameBranch(resource.data.get('branchId', '')) && sameBranch(request.resource.data.get('branchId', ''));\n" +
                 "      allow delete: if isOwner();\n" +
                 "    }\n" +
                 "    match /supplier_debt_payments/{paymentId} {\n" +
@@ -633,24 +697,35 @@ object FirebaseGuideExporter {
                 "    }\n" +
                 "    match /store_days/{dayId} {\n" +
                 "      allow read: if isActiveUser();\n" +
-                "      allow create, update: if isAdmin();\n" +
+                "      allow create: if isAdmin() && sameBranch(request.resource.data.get('branchId', ''));\n" +
+                "      allow update: if isAdmin() && sameBranch(resource.data.get('branchId', '')) && sameBranch(request.resource.data.get('branchId', ''));\n" +
                 "      allow delete: if isOwner();\n" +
                 "    }\n" +
                 "    match /safe_drops/{dropId} {\n" +
                 "      allow read: if isActiveUser();\n" +
-                "      allow create, update, delete: if isAdmin();\n" +
+                "      allow create: if isAdmin() && sameBranch(request.resource.data.get('branchId', ''));\n" +
+                "      allow update, delete: if isAdmin() && sameBranch(resource.data.get('branchId', ''));\n" +
                 "    }\n" +
                 "    match /stock_transfers/{transferId} {\n" +
                 "      allow read: if isActiveUser();\n" +
-                "      allow create, update: if isAdmin();\n" +
+                "      allow create: if isAdmin() && (\n" +
+                "        sameBranch(request.resource.data.get('sourceBranchId', ''))\n" +
+                "        || sameBranch(request.resource.data.get('targetBranchId', ''))\n" +
+                "      );\n" +
+                "      allow update: if isAdmin() && (\n" +
+                "        sameBranch(resource.data.get('sourceBranchId', ''))\n" +
+                "        || sameBranch(resource.data.get('targetBranchId', ''))\n" +
+                "      );\n" +
                 "      allow delete: if isOwner();\n" +
                 "    }\n" +
                 "    match /purchase_orders/{poId} {\n" +
                 "      allow read: if isActiveUser();\n" +
-                "      allow create: if isAdmin();\n" +
+                "      allow create: if isAdmin() && sameBranch(request.resource.data.get('branchId', ''));\n" +
                 "      allow update: if isDcManager() || (\n" +
                 "        isAdmin()\n" +
-                "        && request.resource.data.get('status', '') in ['SUBMITTED', 'RECEIVED']\n" +
+                "        && sameBranch(resource.data.get('branchId', ''))\n" +
+                "        && sameBranch(request.resource.data.get('branchId', ''))\n" +
+                "        && request.resource.data.get('status', '') in ['SUBMITTED', 'PARTIAL_RECEIVED', 'RECEIVED']\n" +
                 "      );\n" +
                 "      allow delete: if isOwner();\n" +
                 "    }\n" +
@@ -660,10 +735,21 @@ object FirebaseGuideExporter {
                 "      allow delete: if isOwner();\n" +
                 "    }\n" +
                 "    match /branch_returns/{returnId} {\n" +
-                "      allow read, create, update: if isAdmin();\n" +
+                "      allow read: if isAdmin();\n" +
+                "      allow create: if isAdmin() && sameBranch(request.resource.data.get('branchId', ''));\n" +
+                "      allow update: if isDcManager() || (\n" +
+                "        isAdmin()\n" +
+                "        && sameBranch(resource.data.get('branchId', ''))\n" +
+                "        && sameBranch(request.resource.data.get('branchId', ''))\n" +
+                "      );\n" +
                 "      allow delete: if isOwner();\n" +
                 "    }\n" +
                 "    match /dc_bad_stocks/{badId} {\n" +
+                "      allow read: if isAdmin();\n" +
+                "      allow create, update: if isDcManager();\n" +
+                "      allow delete: if isOwner();\n" +
+                "    }\n" +
+                "    match /dc_bad_stock_logs/{logId} {\n" +
                 "      allow read: if isAdmin();\n" +
                 "      allow create, update: if isDcManager();\n" +
                 "      allow delete: if isOwner();\n" +

@@ -1,6 +1,7 @@
 package com.example.util
 
 import com.example.data.model.BranchReturn
+import com.example.data.model.DcBadStockEntry
 import com.example.data.model.DcMasterPo
 import com.example.data.model.PurchaseOrder
 import com.example.data.model.StockTransfer
@@ -58,6 +59,17 @@ sealed interface DocumentPrintTarget {
     ) : DocumentPrintTarget {
         override val label: String
             get() = supplierReturn.returnNumber.ifBlank { supplierReturn.id }
+    }
+
+    data class BadStockDisposalDoc(
+        val entry: DcBadStockEntry
+    ) : DocumentPrintTarget {
+        override val label: String
+            get() = if (entry.status.equals("CLAIMED_SUPPLIER", ignoreCase = true)) {
+                "Klaim ${entry.id}"
+            } else {
+                "Musnah ${entry.id}"
+            }
     }
 }
 
@@ -407,6 +419,53 @@ object LogisticsDocumentMapper {
             ),
             notes = ret.notes,
             signatures = listOf("Admin Cabang", "Kurir / Pengantar", "Admin DC / Owner")
+        )
+    }
+
+    fun mapBadStockDisposal(entry: DcBadStockEntry): PrintableLogisticsDoc {
+        val isClaim = entry.status.equals("CLAIMED_SUPPLIER", ignoreCase = true)
+        return PrintableLogisticsDoc(
+            categoryTitle = if (isClaim) {
+                "BUKTI KLAIM BAD STOCK KE SUPPLIER"
+            } else {
+                "BERITA ACARA PEMUSNAHAN BAD STOCK"
+            },
+            docNumber = entry.id.ifBlank { entry.sourceReturnNumber },
+            filePrefix = if (isClaim) "Klaim_BadStock" else "Musnah_BadStock",
+            badgeText = if (isClaim) "KLAIM SUPPLIER" else "DIMUSNAHKAN",
+            accentHex = if (isClaim) "#1D4ED8" else "#B91C1C",
+            softBgHex = if (isClaim) "#EFF6FF" else "#FEF2F2",
+            metaRows = listOfNotNull(
+                "No. Dokumen" to entry.id,
+                "Asal Cabang Retur" to entry.sourceBranchName.ifBlank { entry.sourceBranchId },
+                "No. Retur Cabang" to "${entry.sourceReturnNumber} (${entry.returnCode})",
+                entry.refTransferNumber.takeIf { it.isNotBlank() }?.let { "Ref Kiriman DC" to it },
+                "Diproses Oleh" to entry.resolvedBy.ifBlank { entry.createdBy.ifBlank { "-" } },
+                "Waktu Proses" to FormatUtils.formatDateTimeDisplay(entry.resolvedAt.ifBlank { entry.createdAt })
+            ),
+            itemsTitle = "Item Bad Stock",
+            items = listOf(
+                DocLineItem(
+                    sku = entry.sku.ifBlank { entry.productId },
+                    title = entry.productName,
+                    subtitle = entry.reason,
+                    qtyText = entry.qty.toString(),
+                    unit = entry.unit,
+                    unitPriceText = FormatUtils.formatRupiah(entry.unitCostPrice),
+                    subtotalText = FormatUtils.formatRupiah(entry.totalLossCost)
+                )
+            ),
+            summaryRows = listOf(
+                DocSectionRow("Kode Retur", entry.returnCode),
+                DocSectionRow("Total Qty", "${entry.qty} ${entry.unit}", isBold = true),
+                DocSectionRow("Estimasi Nilai HPP", FormatUtils.formatRupiah(entry.totalLossCost), isBold = true)
+            ),
+            notes = entry.dispositionNotes.ifBlank { entry.reason },
+            signatures = if (isClaim) {
+                listOf("Admin DC / Gudang", "Saksi / Manager", "Perwakilan Supplier")
+            } else {
+                listOf("Admin DC / Gudang", "Saksi Pemusnahan", "Owner / Manager")
+            }
         )
     }
 }

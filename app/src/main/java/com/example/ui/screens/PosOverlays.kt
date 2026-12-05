@@ -14,12 +14,14 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -45,6 +47,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -52,11 +55,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.model.CartItem
 import com.example.data.model.Customer
 import com.example.data.model.HoldBill
 import com.example.data.model.PaymentMethod
@@ -91,6 +98,7 @@ fun CartBottomSheet(
     state: PosUiState,
     onDismiss: () -> Unit,
     onUpdateQty: (String, String, Int) -> Unit,
+    onSetQty: (String, String, Int) -> Unit = { id, unitName, targetQty -> },
     onChangeUnit: (String, String, ProductUnitOption) -> Unit,
     onRemoveItem: (String, String) -> Unit,
     onSelectCustomer: (Customer?) -> Unit,
@@ -111,6 +119,8 @@ fun CartBottomSheet(
     var showHoldLabelDialog by remember { mutableStateOf(false) }
     var showRedeemDialog by remember { mutableStateOf(false) }
     var holdLabel by remember { mutableStateOf("") }
+    var editingQtyItem by remember { mutableStateOf<CartItem?>(null) }
+    var editingQtyText by remember { mutableStateOf("") }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -216,13 +226,28 @@ fun CartBottomSheet(
                                 ) {
                                     Icon(Icons.Rounded.Remove, contentDescription = "Kurangi", tint = TextPrimary)
                                 }
-                                Text(
-                                    text = "${item.qty}",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontFamily = JetBrainsMono,
-                                    color = TextPrimary,
-                                    modifier = Modifier.padding(horizontal = 6.dp)
-                                )
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .heightIn(min = 36.dp)
+                                        .widthIn(min = 44.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(BgElevated)
+                                        .border(1.dp, BorderGlass, RoundedCornerShape(8.dp))
+                                        .clickable {
+                                            editingQtyItem = item
+                                            editingQtyText = item.qty.toString()
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                        .testTag("cart_qty_input_${item.product.id}")
+                                ) {
+                                    Text(
+                                        text = "${item.qty}",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontFamily = JetBrainsMono,
+                                        color = NeonGreen
+                                    )
+                                }
                                 IconButton(
                                     onClick = { onUpdateQty(item.product.id, item.resolvedUnitName, 1) },
                                     modifier = Modifier.size(40.dp)
@@ -654,6 +679,82 @@ fun CartBottomSheet(
             },
             onDismiss = { showRedeemDialog = false }
         )
+    }
+
+    editingQtyItem?.let { target ->
+        val qtyFocusRequester = remember(target.product.id, target.resolvedUnitName) { FocusRequester() }
+        val otherBaseQty = remember(state.cartItems, target) {
+            state.cartItems
+                .filter { it.product.id == target.product.id && it.resolvedUnitName != target.resolvedUnitName }
+                .sumOf { it.baseQty }
+        }
+        val convFactor = target.resolvedConversionFactor.coerceAtLeast(1)
+        val maxAvailableInUnit = ((target.product.stock - otherBaseQty).coerceAtLeast(0)) / convFactor
+        val parsedQty = editingQtyText.toIntOrNull()
+
+        LaunchedEffect(target.product.id, target.resolvedUnitName) {
+            qtyFocusRequester.requestFocus()
+        }
+
+        KasirModalDialog(
+            title = "Ubah Jumlah (${target.resolvedUnitName})",
+            subtitle = target.product.name,
+            onDismiss = { editingQtyItem = null }
+        ) {
+            Text(
+                text = "Stok tersedia: $maxAvailableInUnit ${target.resolvedUnitName} • Isi 0 untuk hapus item",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary
+            )
+            Spacer(Modifier.height(10.dp))
+            KasirTextField(
+                value = editingQtyText,
+                onValueChange = { raw ->
+                    editingQtyText = raw.filter { ch -> ch.isDigit() }.take(7)
+                },
+                label = "Jumlah (${target.resolvedUnitName})",
+                placeholder = "Contoh: 250 atau 1500",
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Number,
+                    imeAction = ImeAction.Done
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(qtyFocusRequester),
+                testTag = "cart_qty_dialog_input"
+            )
+            if (parsedQty != null && parsedQty > maxAvailableInUnit) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "Melebihi stok ($maxAvailableInUnit ${target.resolvedUnitName}). Akan disesuaikan otomatis.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = com.example.ui.theme.WarningAmber
+                )
+            }
+            Spacer(Modifier.height(14.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                GlassSecondaryButton(
+                    text = "Batal",
+                    onClick = { editingQtyItem = null },
+                    modifier = Modifier.weight(1f),
+                    testTag = "cart_qty_dialog_cancel"
+                )
+                NeonPrimaryButton(
+                    text = if (parsedQty == 0) "Hapus" else "Simpan",
+                    onClick = {
+                        val finalQty = editingQtyText.toIntOrNull() ?: target.qty
+                        onSetQty(target.product.id, target.resolvedUnitName, finalQty)
+                        editingQtyItem = null
+                    },
+                    enabled = editingQtyText.isNotEmpty(),
+                    modifier = Modifier.weight(1f),
+                    testTag = "cart_qty_dialog_confirm"
+                )
+            }
+        }
     }
 }
 

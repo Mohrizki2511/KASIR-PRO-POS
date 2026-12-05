@@ -27,6 +27,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.FactCheck
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.LocalShipping
 import androidx.compose.material.icons.rounded.PlaylistAddCheck
@@ -1284,29 +1285,45 @@ fun BranchSkuActivationModal(
 @Composable
 fun DcBadStockModal(
     entries: List<DcBadStockEntry>,
+    logs: List<com.example.data.model.DcBadStockLog> = emptyList(),
+    storeSettings: StoreSettings = StoreSettings(),
     isLoading: Boolean,
     isSubmitting: Boolean,
     onRefresh: () -> Unit,
     onDispose: (badStockId: String, actionStatus: String, notes: String) -> Unit,
+    onFeedbackToast: (String, Boolean) -> Unit = { _, _ -> },
     onDismiss: () -> Unit
 ) {
+    var viewTab by remember { mutableStateOf("SUMMARY") } // SUMMARY | RETURNS | LOGS
     var statusFilter by remember { mutableStateOf("ACTIVE") }
     var noteText by remember { mutableStateOf("") }
+    var expandedSkuId by remember { mutableStateOf<String?>(null) }
+
     val filtered = remember(entries, statusFilter) {
         if (statusFilter == "ALL") entries
         else entries.filter { it.status.equals(statusFilter, ignoreCase = true) }
     }
-    val activeEntries = entries.filter { it.status.equals("ACTIVE", ignoreCase = true) }
+    val activeEntries = remember(entries) { entries.filter { it.status.equals("ACTIVE", ignoreCase = true) } }
     val activeTotalQty = activeEntries.sumOf { it.qty }
     val activeTotalLoss = activeEntries.sumOf { it.totalLossCost }
+    val groupedActiveByProduct = remember(activeEntries) {
+        activeEntries
+            .groupBy { it.productId.ifBlank { it.sku.ifBlank { it.productName } } }
+            .entries
+            .map { (key, list) ->
+                val first = list.first()
+                Triple(key, first, list.sortedByDescending { it.createdAt })
+            }
+            .sortedByDescending { (_, _, list) -> list.sumOf { it.qty } }
+    }
 
     KasirModalDialog(
         title = "Bad Stock DC (BRP & BKE)",
-        subtitle = "Barang rusak pengiriman & expired cabang (terpisah dari stok siap jual DC)",
+        subtitle = "Karantina barang rusak & expired (terpisah dari stok siap jual DC)",
         onDismiss = onDismiss
     ) {
         GlassCard(highlighted = activeTotalQty > 0, modifier = Modifier.fillMaxWidth()) {
-            StoreDayMetricRow("Total Bad Stock Aktif", "$activeTotalQty unit (${activeEntries.size} entri)", valueColor = DangerRed, bold = true)
+            StoreDayMetricRow("Total Bad Stock Aktif", "$activeTotalQty unit (${groupedActiveByProduct.size} SKU • ${activeEntries.size} retur)", valueColor = DangerRed, bold = true)
             StoreDayMetricRow("Estimasi Nilai Kerugian HPP", FormatUtils.formatRupiah(activeTotalLoss), valueColor = WarningAmber, bold = true)
         }
         Spacer(Modifier.height(8.dp))
@@ -1315,20 +1332,13 @@ fun DcBadStockModal(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
         ) {
-            CategoryChip("Aktif (${activeEntries.size})", statusFilter == "ACTIVE") { statusFilter = "ACTIVE" }
-            CategoryChip("Dimusnahkan", statusFilter == "WRITTEN_OFF") { statusFilter = "WRITTEN_OFF" }
-            CategoryChip("Klaim Supplier", statusFilter == "CLAIMED_SUPPLIER") { statusFilter = "CLAIMED_SUPPLIER" }
-            CategoryChip("Semua", statusFilter == "ALL") { statusFilter = "ALL" }
+            CategoryChip("Rekap Produk (${groupedActiveByProduct.size})", viewTab == "SUMMARY") { viewTab = "SUMMARY" }
+            CategoryChip("Per Retur (${entries.size})", viewTab == "RETURNS") { viewTab = "RETURNS" }
+            CategoryChip("Mutasi (${logs.size})", viewTab == "LOGS") { viewTab = "LOGS" }
         }
         Spacer(Modifier.height(8.dp))
-        KasirTextField(
-            value = noteText,
-            onValueChange = { noteText = it.take(160) },
-            label = "Catatan Pemusnahan / Klaim (Opsional)"
-        )
-        Spacer(Modifier.height(8.dp))
         GlassSecondaryButton(
-            text = "Muat Ulang Bad Stock",
+            text = "Muat Ulang Bad Stock & Mutasi",
             icon = Icons.Rounded.Refresh,
             onClick = onRefresh,
             modifier = Modifier.fillMaxWidth(),
@@ -1336,75 +1346,243 @@ fun DcBadStockModal(
         )
         Spacer(Modifier.height(8.dp))
 
-        if (isLoading && entries.isEmpty()) {
-            CircularProgressIndicator(color = NeonGreen, modifier = Modifier.size(24.dp))
-        } else if (filtered.isEmpty()) {
-            EmptyStateCard(
-                icon = Icons.Rounded.Warning,
-                title = "Tidak Ada Data Bad Stock",
-                subtitle = "Belum ada entri Bad Stock DC pada filter status ini."
-            )
-        } else {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                filtered.forEach { entry ->
-                    val (stColor, stBg) = when (entry.status.uppercase()) {
-                        "ACTIVE" -> DangerRed to DangerRedBg
-                        "CLAIMED_SUPPLIER" -> InfoBlue to InfoBlueBg
-                        else -> TextMuted to BgElevated
-                    }
-                    GlassCard(modifier = Modifier.fillMaxWidth()) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(entry.productName, style = MaterialTheme.typography.titleSmall, color = TextPrimary, modifier = Modifier.weight(1f))
-                            StatusChip(text = "${entry.returnCode} • ${entry.status}", color = stColor, bgColor = stBg)
-                        }
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = "SKU ${entry.sku} • ${entry.qty} ${entry.unit} • HPP ${FormatUtils.formatRupiah(entry.totalLossCost)}",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontFamily = JetBrainsMono,
-                            color = WarningAmber
-                        )
-                        Text(
-                            text = "Asal: ${entry.sourceBranchName} • Retur ${entry.sourceReturnNumber}" +
-                                if (entry.refTransferNumber.isNotBlank()) " • Ref ${entry.refTransferNumber}" else "",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = TextSecondary
-                        )
-                        if (entry.reason.isNotBlank()) {
-                            Text("Alasan: ${entry.reason}", style = MaterialTheme.typography.labelSmall, color = TextMuted)
-                        }
-                        if (entry.status.equals("ACTIVE", ignoreCase = true)) {
-                            Spacer(Modifier.height(8.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                                GlassSecondaryButton(
-                                    text = "Klaim Supplier",
-                                    contentColor = InfoBlue,
-                                    borderColor = InfoBlue.copy(alpha = 0.45f),
-                                    enabled = !isSubmitting,
-                                    onClick = { onDispose(entry.id, "CLAIMED_SUPPLIER", noteText) },
-                                    modifier = Modifier.weight(1f),
-                                    testTag = "bad_stock_claim_${entry.id}"
+        when (viewTab) {
+            "SUMMARY" -> {
+                if (isLoading && entries.isEmpty()) {
+                    CircularProgressIndicator(color = NeonGreen, modifier = Modifier.size(24.dp))
+                } else if (groupedActiveByProduct.isEmpty()) {
+                    EmptyStateCard(
+                        icon = Icons.Rounded.Warning,
+                        title = "Bad Stock Aktif Kosong",
+                        subtitle = "Tidak ada stok karantina BRP/BKE aktif di gudang DC."
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        groupedActiveByProduct.forEach { (key, sample, itemEntries) ->
+                            val totalQty = itemEntries.sumOf { it.qty }
+                            val totalLoss = itemEntries.sumOf { it.totalLossCost }
+                            val isExpanded = expandedSkuId == key
+                            val branchSummary = itemEntries
+                                .groupBy { it.sourceBranchName.ifBlank { it.sourceBranchId } }
+                                .entries
+                                .joinToString(", ") { (bName, bList) -> "$bName (${bList.sumOf { it.qty }})" }
+
+                            GlassCard(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { expandedSkuId = if (isExpanded) null else key }
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(sample.productName, style = MaterialTheme.typography.titleSmall, color = TextPrimary)
+                                        Text(
+                                            text = "SKU ${sample.sku} • ${itemEntries.size} retur cabang",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = TextSecondary
+                                        )
+                                    }
+                                    StatusChip(
+                                        text = "$totalQty ${sample.unit}",
+                                        color = DangerRed,
+                                        bgColor = DangerRedBg
+                                    )
+                                }
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = "Total HPP: ${FormatUtils.formatRupiah(totalLoss)}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontFamily = JetBrainsMono,
+                                    color = WarningAmber
                                 )
-                                DangerButton(
-                                    text = "Musnahkan",
-                                    enabled = !isSubmitting,
-                                    isLoading = isSubmitting,
-                                    onClick = { onDispose(entry.id, "WRITTEN_OFF", noteText) },
-                                    modifier = Modifier.weight(1f),
-                                    testTag = "bad_stock_writeoff_${entry.id}"
+                                Text(
+                                    text = "Asal retur: $branchSummary",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextMuted
                                 )
+                                if (isExpanded) {
+                                    Spacer(Modifier.height(6.dp))
+                                    HorizontalDivider(color = BorderGlass)
+                                    Spacer(Modifier.height(6.dp))
+                                    itemEntries.forEach { e ->
+                                        Row(
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)
+                                        ) {
+                                            Text(
+                                                text = "• ${e.sourceBranchName} (${e.returnCode} • ${e.sourceReturnNumber})",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = TextSecondary,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            Text(
+                                                text = "${e.qty} ${e.unit}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontFamily = JetBrainsMono,
+                                                color = DangerRed
+                                            )
+                                        }
+                                    }
+                                }
                             }
-                        } else if (entry.dispositionNotes.isNotBlank()) {
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = "Tindak Lanjut (${entry.resolvedBy}): ${entry.dispositionNotes}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = InfoBlue
-                            )
+                        }
+                    }
+                }
+            }
+
+            "LOGS" -> {
+                if (isLoading && logs.isEmpty()) {
+                    CircularProgressIndicator(color = NeonGreen, modifier = Modifier.size(24.dp))
+                } else if (logs.isEmpty()) {
+                    EmptyStateCard(
+                        icon = Icons.Rounded.History,
+                        title = "Belum Ada Mutasi Bad Stock",
+                        subtitle = "Riwayat masuk (BRP/BKE), pemusnahan, dan klaim supplier akan muncul di sini."
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        logs.forEach { log ->
+                            val (typeLabel, typeColor, typeBg) = when (log.type.uppercase()) {
+                                "BAD_IN" -> Triple("MASUK (${log.returnCode.ifBlank { "RETUR" }})", DangerRed, DangerRedBg)
+                                "BAD_CLAIM_SUPPLIER" -> Triple("KLAIM SUPPLIER", InfoBlue, InfoBlueBg)
+                                else -> Triple("DIMUSNAHKAN", WarningAmber, WarningAmberBg)
+                            }
+                            val qtySign = if (log.qtyChange > 0) "+${log.qtyChange}" else "${log.qtyChange}"
+                            GlassCard(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(log.productName, style = MaterialTheme.typography.titleSmall, color = TextPrimary, modifier = Modifier.weight(1f))
+                                    StatusChip(text = typeLabel, color = typeColor, bgColor = typeBg)
+                                }
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = "$qtySign ${log.unit}  (${log.badStockBefore} → ${log.badStockAfter}) • HPP ${FormatUtils.formatRupiah(log.totalLossCost)}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontFamily = JetBrainsMono,
+                                    color = typeColor
+                                )
+                                Text(
+                                    text = buildString {
+                                        val biz = log.businessDate.ifBlank { FormatUtils.toApiDateKey(log.createdAt) }
+                                        append(FormatUtils.apiDateToDisplay(biz))
+                                        if (log.sourceBranchName.isNotBlank()) append(" • ${log.sourceBranchName}")
+                                        if (log.createdBy.isNotBlank()) append(" • Oleh ${log.createdBy}")
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextSecondary
+                                )
+                                if (log.notes.isNotBlank()) {
+                                    Text(log.notes, style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            else -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                ) {
+                    CategoryChip("Aktif (${activeEntries.size})", statusFilter == "ACTIVE") { statusFilter = "ACTIVE" }
+                    CategoryChip("Dimusnahkan", statusFilter == "WRITTEN_OFF") { statusFilter = "WRITTEN_OFF" }
+                    CategoryChip("Klaim Supplier", statusFilter == "CLAIMED_SUPPLIER") { statusFilter = "CLAIMED_SUPPLIER" }
+                    CategoryChip("Semua", statusFilter == "ALL") { statusFilter = "ALL" }
+                }
+                Spacer(Modifier.height(8.dp))
+                KasirTextField(
+                    value = noteText,
+                    onValueChange = { noteText = it.take(160) },
+                    label = "Catatan Pemusnahan / Klaim (Opsional)"
+                )
+                Spacer(Modifier.height(8.dp))
+
+                if (isLoading && entries.isEmpty()) {
+                    CircularProgressIndicator(color = NeonGreen, modifier = Modifier.size(24.dp))
+                } else if (filtered.isEmpty()) {
+                    EmptyStateCard(
+                        icon = Icons.Rounded.Warning,
+                        title = "Tidak Ada Data Bad Stock",
+                        subtitle = "Belum ada entri Bad Stock DC pada filter status ini."
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        filtered.forEach { entry ->
+                            val (stColor, stBg) = when (entry.status.uppercase()) {
+                                "ACTIVE" -> DangerRed to DangerRedBg
+                                "CLAIMED_SUPPLIER" -> InfoBlue to InfoBlueBg
+                                else -> TextMuted to BgElevated
+                            }
+                            GlassCard(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(entry.productName, style = MaterialTheme.typography.titleSmall, color = TextPrimary, modifier = Modifier.weight(1f))
+                                    StatusChip(text = "${entry.returnCode} • ${entry.status}", color = stColor, bgColor = stBg)
+                                }
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = "SKU ${entry.sku} • ${entry.qty} ${entry.unit} • HPP ${FormatUtils.formatRupiah(entry.totalLossCost)}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontFamily = JetBrainsMono,
+                                    color = WarningAmber
+                                )
+                                Text(
+                                    text = "Asal: ${entry.sourceBranchName} • Retur ${entry.sourceReturnNumber}" +
+                                        if (entry.refTransferNumber.isNotBlank()) " • Ref ${entry.refTransferNumber}" else "",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextSecondary
+                                )
+                                if (entry.reason.isNotBlank()) {
+                                    Text("Alasan: ${entry.reason}", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                                }
+                                if (entry.status.equals("ACTIVE", ignoreCase = true)) {
+                                    Spacer(Modifier.height(8.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                        GlassSecondaryButton(
+                                            text = "Klaim Supplier",
+                                            contentColor = InfoBlue,
+                                            borderColor = InfoBlue.copy(alpha = 0.45f),
+                                            enabled = !isSubmitting,
+                                            onClick = { onDispose(entry.id, "CLAIMED_SUPPLIER", noteText) },
+                                            modifier = Modifier.weight(1f),
+                                            testTag = "bad_stock_claim_${entry.id}"
+                                        )
+                                        DangerButton(
+                                            text = "Musnahkan",
+                                            enabled = !isSubmitting,
+                                            isLoading = isSubmitting,
+                                            onClick = { onDispose(entry.id, "WRITTEN_OFF", noteText) },
+                                            modifier = Modifier.weight(1f),
+                                            testTag = "bad_stock_writeoff_${entry.id}"
+                                        )
+                                    }
+                                } else {
+                                    if (entry.dispositionNotes.isNotBlank()) {
+                                        Spacer(Modifier.height(4.dp))
+                                        Text(
+                                            text = "Tindak Lanjut (${entry.resolvedBy}): ${entry.dispositionNotes}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = InfoBlue
+                                        )
+                                    }
+                                    Spacer(Modifier.height(6.dp))
+                                    LogisticsPrintActionRow(
+                                        target = DocumentPrintTarget.BadStockDisposalDoc(entry),
+                                        storeSettings = storeSettings,
+                                        onFeedbackToast = onFeedbackToast,
+                                        testTagPrefix = "bad_stock_print_${entry.id}"
+                                    )
+                                }
+                            }
                         }
                     }
                 }

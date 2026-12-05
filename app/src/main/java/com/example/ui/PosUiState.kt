@@ -12,6 +12,7 @@ import com.example.data.model.Customer
 import com.example.data.model.DashboardSummary
 import com.example.data.model.DateRangeFilter
 import com.example.data.model.DcBadStockEntry
+import com.example.data.model.DcBadStockLog
 import com.example.data.model.DcMasterPo
 import com.example.data.model.EodPreviewSummary
 import com.example.data.model.Expense
@@ -249,6 +250,7 @@ data class PosUiState(
     val branchReturns: List<BranchReturn> = emptyList(),
     val isLoadingBranchReturns: Boolean = false,
     val dcBadStocks: List<DcBadStockEntry> = emptyList(),
+    val dcBadStockLogs: List<DcBadStockLog> = emptyList(),
     val isLoadingDcBadStocks: Boolean = false,
     val skuActivationTargetBranchId: String = "",
     val skuActivationItems: List<BranchSkuActivationItem> = emptyList(),

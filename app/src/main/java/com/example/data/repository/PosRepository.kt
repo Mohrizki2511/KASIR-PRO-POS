@@ -18,6 +18,7 @@ import com.example.data.model.CartItem
 import com.example.data.model.Customer
 import com.example.data.model.DashboardSummary
 import com.example.data.model.DcBadStockEntry
+import com.example.data.model.DcBadStockLog
 import com.example.data.model.DcMasterPo
 import com.example.data.model.DcMasterPoItem
 import com.example.data.model.DcReceiptItemInput
@@ -73,6 +74,7 @@ import com.google.firebase.auth.FirebaseAuthInvalidUserException
 import com.google.firebase.auth.FirebaseAuthUserCollisionException
 import com.google.firebase.firestore.DocumentReference
 import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FieldPath
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -81,7 +83,11 @@ import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.QuerySnapshot
 import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.Source
+import com.google.firebase.firestore.WriteBatch
 import com.google.firebase.firestore.firestoreSettings
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
@@ -94,6 +100,15 @@ data class PagedResult<T>(
     val total: Int,
     val hasMore: Boolean,
     val categories: List<String> = emptyList()
+)
+
+private data class CheckoutPreReads(
+    val storeDay: DocumentSnapshot,
+    val settings: DocumentSnapshot,
+    val products: Map<String, DocumentSnapshot>,
+    val branchStocks: Map<String, DocumentSnapshot>,
+    val cluster: DocumentSnapshot?,
+    val customer: DocumentSnapshot?
 )
 
 data class LoginResult(
@@ -562,6 +577,102 @@ class PosRepository(
         val tag = branchCodeTag(branchId)
         val suffix = clientId.take(6).uppercase()
         return if (tag.isNotBlank()) "$prefix-OFF-$tag-$dateKey-$suffix" else "$prefix-OFF-$dateKey-$suffix"
+    }
+
+    private fun nowJakartaTimeCompact(): String {
+        val sdf = java.text.SimpleDateFormat("HHmmss", java.util.Locale.US)
+        sdf.timeZone = java.util.TimeZone.getTimeZone("Asia/Jakarta")
+        return sdf.format(java.util.Date())
+    }
+
+    /**
+     * Generates a collision-free document/receipt ID based on Jakarta time + unique code
+     * so concurrent cashiers/admins never contend on a shared `_counters` document.
+     * Example: TRX-MI01-20261204-143522-9F3A
+     */
+    private fun fastTimeUniqueDocId(
+        prefix: String,
+        branchId: String,
+        dateKey: String,
+        clientId: String,
+        suffix: String = ""
+    ): String {
+        val tag = branchCodeTag(branchId)
+        val timePart = nowJakartaTimeCompact()
+        val uniqueCode = clientId.replace("-", "").takeLast(4).uppercase().padStart(4, '0')
+        val base = if (tag.isNotBlank()) {
+            "$prefix-$tag-$dateKey-$timePart-$uniqueCode"
+        } else {
+            "$prefix-$dateKey-$timePart-$uniqueCode"
+        }
+        return if (suffix.isNotBlank()) "$base-$suffix" else base
+    }
+
+    /**
+     * Reads many documents by ID in parallel using Firestore `whereIn(documentId, chunk)` (max 30 per query).
+     * Reduces e.g. 40 sequential round-trips down to 2 concurrent queries (~1 round-trip).
+     */
+    private suspend fun fetchDocumentsByIdsParallel(
+        collection: String,
+        ids: Collection<String>,
+        isOnline: Boolean = true
+    ): Map<String, DocumentSnapshot> {
+        val distinctIds = ids.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        if (distinctIds.isEmpty()) return emptyMap()
+        val chunks = distinctIds.chunked(30)
+        val results = coroutineScope {
+            chunks.map { chunk ->
+                async {
+                    db.collection(collection)
+                        .whereIn(FieldPath.documentId(), chunk)
+                        .getSmart(isOnline)
+                        .documents
+                }
+            }.awaitAll()
+        }
+        val map = LinkedHashMap<String, DocumentSnapshot>(distinctIds.size)
+        results.forEach { docs ->
+            docs.forEach { snap -> map[snap.id] = snap }
+        }
+        return map
+    }
+
+    /**
+     * Reads the freshest server snapshot when online (to guard against double-receipt),
+     * falling back gracefully to [getSmart] if the network is slow.
+     */
+    private suspend fun DocumentReference.getFreshServerFirst(): DocumentSnapshot {
+        return try {
+            withTimeoutOrNull(8000L) { get(Source.SERVER).await() } ?: getSmart(true)
+        } catch (e: FirebaseFirestoreException) {
+            if (e.code == FirebaseFirestoreException.Code.UNAVAILABLE ||
+                e.code == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED
+            ) {
+                getSmart(true)
+            } else {
+                throw mapFirestoreException(e)
+            }
+        }
+    }
+
+    /**
+     * Executes WriteBatch operations atomically in a single RPC when count <= 450
+     * (Firestore hard limit is 500 ops/batch). Automatically splits into sequential
+     * batches if a massive transfer/PO ever exceeds 450 ops.
+     */
+    private suspend fun commitBatchOperations(ops: List<(WriteBatch) -> Unit>) {
+        if (ops.isEmpty()) return
+        if (ops.size <= 450) {
+            val batch = db.batch()
+            ops.forEach { it(batch) }
+            batch.commit().await()
+            return
+        }
+        ops.chunked(450).forEach { chunk ->
+            val batch = db.batch()
+            chunk.forEach { it(batch) }
+            batch.commit().await()
+        }
     }
 
     private fun resolveEffectiveBranchFilter(requestedBranchFilterId: String): String {
@@ -1662,6 +1773,8 @@ class PosRepository(
         isOnline: Boolean = true
     ): Product {
         requireAdmin()
+        val activeProdDay = requireActiveOpenStoreDay(activeBranchId(), isOnline)
+        val prodBusinessDate = activeProdDay.businessDate
         val cleanName = name.trim()
         val cleanSku = sku.trim()
         val cleanCategory = category.trim().ifBlank { "Umum" }
@@ -1808,6 +1921,46 @@ class PosRepository(
             if (isOnline) {
                 withTimeoutOrNull(8000L) { bsTask.await() }
             }
+            // Record stock_logs if product stock was created (>0) or modified directly via Edit Product
+            val prevStockVal = existingBs?.stock ?: 0
+            val stockDelta = stock - prevStockVal
+            if (stockDelta != 0) {
+                val stkDateKey = businessDateKey(prodBusinessDate)
+                val stkClientId = FormatUtils.generateClientId()
+                val stkLogId = scopedOfflineId("STK", branchId, stkDateKey, stkClientId)
+                val logType = if (existingBs == null && stockDelta > 0) "IN" else "OPNAME"
+                val logNote = if (existingBs == null) {
+                    "Stok awal produk baru ($cleanName)"
+                } else {
+                    "Edit stok langsung via Master Produk ($prevStockVal -> $stock)"
+                }
+                val logTask = db.collection("stock_logs").document(stkLogId).set(
+                    mapOf(
+                        "id" to stkLogId,
+                        "clientId" to stkClientId,
+                        "branchId" to branchId,
+                        "branchName" to branchName,
+                        "businessDate" to prodBusinessDate,
+                        "productId" to docId,
+                        "productName" to cleanName,
+                        "sku" to cleanSku,
+                        "type" to logType,
+                        "qtyChange" to stockDelta,
+                        "stockBefore" to prevStockVal,
+                        "stockAfter" to stock,
+                        "referenceId" to docId,
+                        "notes" to logNote,
+                        "createdBy" to currentUsername(),
+                        "createdAt" to now,
+                        "updatedAt" to now,
+                        "isDeleted" to "FALSE",
+                        "_dk" to stkDateKey
+                    )
+                )
+                if (isOnline) {
+                    withTimeoutOrNull(5000L) { logTask.await() }
+                }
+            }
             savedBranchStock = BranchStock(
                 id = bsDocId,
                 branchId = branchId,
@@ -1827,6 +1980,8 @@ class PosRepository(
                 skipBelowMinor = existingBs?.skipBelowMinor ?: false,
                 avgDailySales = existingBs?.avgDailySales ?: 0.0,
                 pkmUpdatedAt = existingBs?.pkmUpdatedAt ?: "",
+                reservedQty = existingBs?.reservedQty ?: 0,
+                badStockQty = existingBs?.badStockQty ?: 0,
                 isActiveAtBranch = existingBs?.isActiveAtBranch ?: true,
                 updatedAt = now
             )
@@ -1863,6 +2018,7 @@ class PosRepository(
 
     suspend fun deleteProduct(id: String, isOnline: Boolean = true) {
         requireAdmin()
+        requireActiveOpenStoreDay(activeBranchId(), isOnline)
         val task = db.collection("products").document(id).update(
             mapOf(
                 "isDeleted" to "TRUE",
@@ -1900,12 +2056,14 @@ class PosRepository(
         }
 
         val now = FormatUtils.nowJakartaTimestamp()
-        val dateKey = FormatUtils.todayDateKey()
         val clientId = FormatUtils.generateClientId()
         val actor = currentUsername()
         val branch = activeBranch()
         val branchId = activeBranchId()
         val branchName = activeBranchName()
+        val activeDay = requireActiveOpenStoreDay(branchId, isOnline)
+        val activeBusinessDate = activeDay.businessDate
+        val dateKey = businessDateKey(activeBusinessDate)
         val clusterId = branch?.clusterId?.trim().orEmpty()
         val cachedCluster = localStore.getCachedPriceClusters().firstOrNull { it.id == clusterId && it.isActive }
 
@@ -1946,6 +2104,14 @@ class PosRepository(
                     if (stockAfter < 0) {
                         throw ApiException("Stok tidak mencukupi (tersedia: $stockBefore).", code = "VALIDATION")
                     }
+                    val reservedLock = parsedBs?.reservedQty ?: 0
+                    if (delta < 0 && stockAfter < reservedLock) {
+                        val freeQty = (stockBefore - reservedLock).coerceAtLeast(0)
+                        throw ApiException(
+                            "Stok siap pakai tidak cukup ($freeQty). Ada $reservedLock unit sedang terkunci untuk draft kiriman IN_TRANSIT.",
+                            code = "VALIDATION"
+                        )
+                    }
 
                     val nextSeq = readCounterSeq(counterSnap) + 1L
                     val logId = scopedDocId("STK", branchId, dateKey, nextSeq)
@@ -1984,6 +2150,7 @@ class PosRepository(
                             "clientId" to clientId,
                             "branchId" to branchId,
                             "branchName" to branchName,
+                            "businessDate" to activeBusinessDate,
                             "productId" to masterProduct.id,
                             "productName" to masterProduct.name,
                             "sku" to masterProduct.sku,
@@ -2091,6 +2258,7 @@ class PosRepository(
                 "clientId" to clientId,
                 "branchId" to branchId,
                 "branchName" to branchName,
+                "businessDate" to activeBusinessDate,
                 "productId" to masterProduct.id,
                 "productName" to masterProduct.name,
                 "sku" to masterProduct.sku,
@@ -2175,7 +2343,7 @@ class PosRepository(
                 val matchBranch = matchesBranchFilter(log.branchId, effectiveBranch)
                 val matchProd = productId.isBlank() || log.productId == productId
                 val matchType = typeFilter.isBlank() || log.type.equals(typeFilter, ignoreCase = true)
-                val logComp = FormatUtils.toComparableDateKey(log.createdAt)
+                val logComp = FormatUtils.toComparableDateKey(log.businessDate.ifBlank { log.createdAt })
                 val matchFrom = fromComp.isBlank() || logComp.isBlank() || logComp >= fromComp
                 val matchTo = toComp.isBlank() || logComp.isBlank() || logComp <= toComp
                 matchBranch && matchProd && matchType && matchFrom && matchTo
@@ -2246,6 +2414,7 @@ class PosRepository(
         notes: String,
         isOnline: Boolean
     ): Pair<Customer, Boolean> {
+        requireActiveOpenStoreDay(activeBranchId(), isOnline)
         val cleanName = name.trim()
         val cleanPhone = phone.trim()
         val cleanNotes = notes.trim()
@@ -2321,6 +2490,7 @@ class PosRepository(
 
     suspend fun deleteCustomer(id: String, isOnline: Boolean = true) {
         requireAdmin()
+        requireActiveOpenStoreDay(activeBranchId(), isOnline)
         val task = db.collection("customers").document(id).update(
             mapOf(
                 "isDeleted" to "TRUE",
@@ -2395,7 +2565,7 @@ class PosRepository(
         }
 
         val now = FormatUtils.nowJakartaTimestamp()
-        val dateKey = FormatUtils.todayDateKey()
+        val dateKey = businessDateKey(activeBusinessDate)
         val clientId = FormatUtils.generateClientId()
         val resolvedCashierName = cashierName.ifBlank { uname }
 
@@ -2748,8 +2918,6 @@ class PosRepository(
 
         val clientId = FormatUtils.generateClientId()
         val now = FormatUtils.nowJakartaTimestamp()
-        val trxDate = FormatUtils.todayJakartaBusinessDate()
-        val dateKey = FormatUtils.todayDateKey()
         val cashierUsername = currentUsername()
         val resolvedCashierName = cashierName.ifBlank { cashierUsername }
         val cleanNotes = notes.trim()
@@ -2758,6 +2926,8 @@ class PosRepository(
         val branchName = activeBranchName()
         val activeDay = requireActiveOpenStoreDay(branchId, isOnline)
         val activeBusinessDate = activeDay.businessDate
+        val dateKey = businessDateKey(activeBusinessDate)
+        val trxDate = FormatUtils.apiDateToDisplay(activeBusinessDate).ifBlank { FormatUtils.todayJakartaBusinessDate() }
         val clusterId = branch?.clusterId?.trim().orEmpty()
         val cachedCluster = localStore.getCachedPriceClusters().firstOrNull { it.id == clusterId && it.isActive }
 
@@ -2769,315 +2939,333 @@ class PosRepository(
 
         if (isOnline) {
             try {
-                return db.runTransaction { tx ->
-                    val settingsRef = db.collection("store_settings").document("SET-DEFAULT")
-                    val storeDayRef = db.collection("store_days").document(storeDayDocId(branchId, activeBusinessDate))
-                    val trxCounterRef = db.collection("_counters").document(scopedCounterDocId("TRX", branchId, dateKey))
-                    val stkCounterRef = db.collection("_counters").document(scopedCounterDocId("STK", branchId, dateKey))
-                    val productRefs = requestedQtyMap.keys.associateWith { pid ->
-                        db.collection("products").document(pid)
-                    }
-                    val branchStockRefs = if (branchId.isNotBlank()) {
-                        requestedQtyMap.keys.associateWith { pid ->
-                            db.collection("branch_stocks").document(branchStockDocId(branchId, pid))
-                        }
-                    } else emptyMap()
-                    val clusterRef = clusterId.takeIf { it.isNotBlank() }?.let { cid ->
-                        db.collection("price_clusters").document(cid)
-                    }
-                    val customerRef = customerId.takeIf { it.isNotBlank() }?.let {
-                        db.collection("customers").document(it)
-                    }
+                val settingsRef = db.collection("store_settings").document("SET-DEFAULT")
+                val storeDayRef = db.collection("store_days").document(storeDayDocId(branchId, activeBusinessDate))
+                val productRefs = requestedQtyMap.keys.associateWith { pid ->
+                    db.collection("products").document(pid)
+                }
+                val branchStockDocIds = if (branchId.isNotBlank()) {
+                    requestedQtyMap.keys.associateWith { pid -> branchStockDocId(branchId, pid) }
+                } else emptyMap()
+                val branchStockRefs = branchStockDocIds.mapValues { (_, docId) ->
+                    db.collection("branch_stocks").document(docId)
+                }
+                val clusterRef = clusterId.takeIf { it.isNotBlank() }?.let { cid ->
+                    db.collection("price_clusters").document(cid)
+                }
+                val customerRef = customerId.takeIf { it.isNotBlank() }?.let {
+                    db.collection("customers").document(it)
+                }
 
-                    // 1. ALL READS FIRST
-                    val storeDaySnap = tx.get(storeDayRef)
-                    if (storeDaySnap.exists() && !storeDaySnap.isSoftDeleted()) {
-                        val sd = FirestoreMappers.toStoreDay(storeDaySnap)
-                        if (sd.isLocked) {
-                            throw ApiException(
-                                "Hari bisnis ${FormatUtils.apiDateToDisplay(activeBusinessDate)} sudah ditutup (EOD Lock). Jalankan SOD baru untuk transaksi.",
-                                code = "EOD_LOCKED"
-                            )
-                        }
+                // 1. PARALLEL PRE-READS (Opsi A: ~2-3 concurrent RPCs instead of 2*N sequential tx.get)
+                val (storeDaySnap, settingsSnap, productSnaps, branchStockSnapsByDocId, clusterSnap, customerSnap) = coroutineScope {
+                    val sdDeferred = async { storeDayRef.getSmart(true) }
+                    val setDeferred = async { settingsRef.getSmart(true) }
+                    val prodDeferred = async { fetchDocumentsByIdsParallel("products", requestedQtyMap.keys, isOnline = true) }
+                    val bsDeferred = async {
+                        if (branchStockDocIds.isNotEmpty()) {
+                            fetchDocumentsByIdsParallel("branch_stocks", branchStockDocIds.values, isOnline = true)
+                        } else emptyMap()
                     }
-                    val settingsSnap = tx.get(settingsRef)
-                    val trxCounterSnap = tx.get(trxCounterRef)
-                    val stkCounterSnap = tx.get(stkCounterRef)
-                    val productSnaps = productRefs.mapValues { (_, ref) -> tx.get(ref) }
-                    val branchStockSnaps = branchStockRefs.mapValues { (_, ref) -> tx.get(ref) }
-                    val clusterSnap = clusterRef?.let { tx.get(it) }
-                    val customerSnap = customerRef?.let { tx.get(it) }
+                    val clDeferred = async { clusterRef?.getSmart(true) }
+                    val custDeferred = async { customerRef?.getSmart(true) }
+                    CheckoutPreReads(
+                        storeDay = sdDeferred.await(),
+                        settings = setDeferred.await(),
+                        products = prodDeferred.await(),
+                        branchStocks = bsDeferred.await(),
+                        cluster = clDeferred.await(),
+                        customer = custDeferred.await()
+                    )
+                }
 
-                    val txCluster = if (clusterSnap != null && clusterSnap.exists() && !clusterSnap.isSoftDeleted()) {
-                        FirestoreMappers.toPriceCluster(clusterSnap).takeIf { it.isActive }
-                    } else cachedCluster
-
-                    // 2. VALIDATE STOCK & CUSTOMER POINTS
-                    val productsMap = mutableMapOf<String, Product>()
-                    requestedQtyMap.forEach { (pid, reqQty) ->
-                        val pSnap = productSnaps[pid]
-                        if (pSnap == null || !pSnap.exists() || pSnap.isSoftDeleted()) {
-                            throw ApiException("Produk dengan ID $pid tidak ditemukan.", code = "VALIDATION")
-                        }
-                        val masterProd = FirestoreMappers.toProduct(pSnap)
-                        val bsSnap = branchStockSnaps[pid]
-                        val branchStock = if (bsSnap != null && bsSnap.exists() && !bsSnap.isSoftDeleted()) {
-                            FirestoreMappers.toBranchStock(bsSnap)
-                        } else null
-                        val prod = applyBranchStockAndCluster(masterProd, branchId, branchStock, txCluster)
-                        if (prod.stock < reqQty) {
-                            throw ApiException(
-                                "Stok produk \"${prod.name}\" tidak mencukupi (tersedia: ${prod.stock}).",
-                                code = "VALIDATION"
-                            )
-                        }
-                        productsMap[pid] = prod
+                if (storeDaySnap.exists() && !storeDaySnap.isSoftDeleted()) {
+                    val sd = FirestoreMappers.toStoreDay(storeDaySnap)
+                    if (sd.isLocked) {
+                        throw ApiException(
+                            "Hari bisnis ${FormatUtils.apiDateToDisplay(activeBusinessDate)} sudah ditutup (EOD Lock). Jalankan SOD baru untuk transaksi.",
+                            code = "EOD_LOCKED"
+                        )
                     }
+                }
 
-                    val targetCustomer = if (customerRef != null) {
-                        if (customerSnap == null || !customerSnap.exists() || customerSnap.isSoftDeleted()) {
-                            throw ApiException("Pelanggan dengan ID $customerId tidak ditemukan.", code = "VALIDATION")
-                        }
-                        val cust = FirestoreMappers.toCustomer(customerSnap)
-                        if (redeemPoints > 0 && cust.loyaltyPoints < redeemPoints) {
-                            throw ApiException(
-                                "Poin pelanggan tidak mencukupi (tersedia: ${cust.loyaltyPoints} poin).",
-                                code = "VALIDATION"
-                            )
-                        }
-                        cust
+                val txCluster = if (clusterSnap != null && clusterSnap.exists() && !clusterSnap.isSoftDeleted()) {
+                    FirestoreMappers.toPriceCluster(clusterSnap).takeIf { it.isActive }
+                } else cachedCluster
+
+                // 2. VALIDATE STOCK & CUSTOMER POINTS
+                val productsMap = mutableMapOf<String, Product>()
+                requestedQtyMap.forEach { (pid, reqQty) ->
+                    val pSnap = productSnaps[pid]
+                    if (pSnap == null || !pSnap.exists() || pSnap.isSoftDeleted()) {
+                        throw ApiException("Produk dengan ID $pid tidak ditemukan.", code = "VALIDATION")
+                    }
+                    val masterProd = FirestoreMappers.toProduct(pSnap)
+                    val bsDocId = branchStockDocIds[pid]
+                    val bsSnap = bsDocId?.let { branchStockSnapsByDocId[it] }
+                    val branchStock = if (bsSnap != null && bsSnap.exists() && !bsSnap.isSoftDeleted()) {
+                        FirestoreMappers.toBranchStock(bsSnap)
                     } else null
+                    val prod = applyBranchStockAndCluster(masterProd, branchId, branchStock, txCluster)
+                    val reservedLock = (branchStock?.reservedQty ?: 0).coerceAtLeast(0)
+                    val availableStock = (prod.stock - reservedLock).coerceAtLeast(0)
+                    if (availableStock < reqQty) {
+                        val detail = if (reservedLock > 0) {
+                            "tersedia: $availableStock (fisik ${prod.stock}, terkunci transfer IN_TRANSIT: $reservedLock)"
+                        } else {
+                            "tersedia: ${prod.stock}"
+                        }
+                        throw ApiException(
+                            "Stok produk \"${prod.name}\" tidak mencukupi ($detail).",
+                            code = "VALIDATION"
+                        )
+                    }
+                    productsMap[pid] = prod
+                }
 
-                    val storeSettings = if (settingsSnap.exists() && !settingsSnap.isSoftDeleted()) {
-                        FirestoreMappers.toStoreSettings(settingsSnap, localStore.getRedeemPointValue())
+                val targetCustomer = if (customerRef != null) {
+                    if (customerSnap == null || !customerSnap.exists() || customerSnap.isSoftDeleted()) {
+                        throw ApiException("Pelanggan dengan ID $customerId tidak ditemukan.", code = "VALIDATION")
+                    }
+                    val cust = FirestoreMappers.toCustomer(customerSnap)
+                    if (redeemPoints > 0 && cust.loyaltyPoints < redeemPoints) {
+                        throw ApiException(
+                            "Poin pelanggan tidak mencukupi (tersedia: ${cust.loyaltyPoints} poin).",
+                            code = "VALIDATION"
+                        )
+                    }
+                    cust
+                } else null
+
+                val storeSettings = if (settingsSnap.exists() && !settingsSnap.isSoftDeleted()) {
+                    FirestoreMappers.toStoreSettings(settingsSnap, localStore.getRedeemPointValue())
+                } else {
+                    localStore.getStoreSettings()
+                }
+
+                // 3. COMPUTE TOTALS, TIME+UNIQUE IDS, STOCK LOGS & POINTS (no `_counters` contention)
+                val trxId = fastTimeUniqueDocId("TRX", branchId, dateKey, clientId)
+
+                var subtotal = 0.0
+                var totalCost = 0.0
+                val normalizedItems = mutableListOf<TransactionItem>()
+                val stockLogWrites = mutableListOf<Pair<DocumentReference, Map<String, Any>>>()
+
+                cartItems.forEachIndexed { idx, cartItem ->
+                    val prod = productsMap[cartItem.product.id]!!
+                    val qty = cartItem.qty
+                    val factor = cartItem.resolvedConversionFactor
+                    val baseQty = qty * factor
+                    val unitName = cartItem.resolvedUnitName
+                    val unitSellPrice = when {
+                        factor == 1 && cartItem.customUnitSellPrice == null ->
+                            prod.effectiveBaseUnitPrice(qty).takeIf { it >= 0.0 } ?: cartItem.effectiveUnitPrice
+                        cartItem.customUnitSellPrice != null && cartItem.customUnitSellPrice > 0.0 ->
+                            cartItem.customUnitSellPrice
+                        else ->
+                            prod.additionalUnits
+                                .firstOrNull { it.unitName.equals(unitName, ignoreCase = true) && it.conversionFactor == factor }
+                                ?.sellPrice?.takeIf { it > 0.0 }
+                                ?: (prod.sellPrice * factor)
+                    }
+                    val unitCostPrice = prod.costPrice
+                    val lineSub = unitSellPrice * qty
+                    subtotal += lineSub
+                    totalCost += unitCostPrice * baseQty
+
+                    val stockBefore = prod.stock
+                    val stockAfter = stockBefore - baseQty
+                    productsMap[prod.id] = prod.copy(stock = stockAfter)
+
+                    normalizedItems.add(
+                        TransactionItem(
+                            productId = prod.id,
+                            sku = prod.sku,
+                            productName = prod.name,
+                            unit = unitName,
+                            qty = qty,
+                            price = unitSellPrice,
+                            costPrice = unitCostPrice,
+                            subtotal = lineSub,
+                            conversionFactor = factor,
+                            baseQty = baseQty
+                        )
+                    )
+
+                    val stkId = fastTimeUniqueDocId("STK", branchId, dateKey, clientId, (idx + 1).toString().padStart(2, '0'))
+                    val saleNote = if (factor > 1) {
+                        "Penjualan $trxId ($qty $unitName = $baseQty ${prod.unit})"
                     } else {
-                        localStore.getStoreSettings()
+                        "Penjualan $trxId"
                     }
-
-                    // 3. COMPUTE TOTALS, IDS, STOCK LOGS & POINTS
-                    val nextTrxSeq = readCounterSeq(trxCounterSnap) + 1L
-                    val trxId = scopedDocId("TRX", branchId, dateKey, nextTrxSeq)
-                    val baseStkSeq = readCounterSeq(stkCounterSnap)
-
-                    var subtotal = 0.0
-                    var totalCost = 0.0
-                    val normalizedItems = mutableListOf<TransactionItem>()
-                    val stockLogWrites = mutableListOf<Pair<DocumentReference, Map<String, Any>>>()
-
-                    cartItems.forEachIndexed { idx, cartItem ->
-                        val prod = productsMap[cartItem.product.id]!!
-                        val qty = cartItem.qty
-                        val factor = cartItem.resolvedConversionFactor
-                        val baseQty = qty * factor
-                        val unitName = cartItem.resolvedUnitName
-                        val unitSellPrice = when {
-                            factor == 1 && cartItem.customUnitSellPrice == null ->
-                                prod.effectiveBaseUnitPrice(qty).takeIf { it >= 0.0 } ?: cartItem.effectiveUnitPrice
-                            cartItem.customUnitSellPrice != null && cartItem.customUnitSellPrice > 0.0 ->
-                                cartItem.customUnitSellPrice
-                            else ->
-                                prod.additionalUnits
-                                    .firstOrNull { it.unitName.equals(unitName, ignoreCase = true) && it.conversionFactor == factor }
-                                    ?.sellPrice?.takeIf { it > 0.0 }
-                                    ?: (prod.sellPrice * factor)
-                        }
-                        val unitCostPrice = prod.costPrice
-                        val lineSub = unitSellPrice * qty
-                        subtotal += lineSub
-                        totalCost += unitCostPrice * baseQty
-
-                        val stockBefore = prod.stock
-                        val stockAfter = stockBefore - baseQty
-                        productsMap[prod.id] = prod.copy(stock = stockAfter)
-
-                        normalizedItems.add(
-                            TransactionItem(
-                                productId = prod.id,
-                                sku = prod.sku,
-                                productName = prod.name,
-                                unit = unitName,
-                                qty = qty,
-                                price = unitSellPrice,
-                                costPrice = unitCostPrice,
-                                subtotal = lineSub,
-                                conversionFactor = factor,
-                                baseQty = baseQty
-                            )
+                    stockLogWrites.add(
+                        db.collection("stock_logs").document(stkId) to mapOf(
+                            "id" to stkId,
+                            "clientId" to "$clientId-${prod.id}-${idx + 1}",
+                            "branchId" to branchId,
+                            "branchName" to branchName,
+                            "businessDate" to activeBusinessDate,
+                            "productId" to prod.id,
+                            "productName" to prod.name,
+                            "sku" to prod.sku,
+                            "type" to "SALE",
+                            "qtyChange" to -baseQty,
+                            "stockBefore" to stockBefore,
+                            "stockAfter" to stockAfter,
+                            "referenceId" to trxId,
+                            "notes" to saleNote,
+                            "createdBy" to cashierUsername,
+                            "createdAt" to now,
+                            "updatedAt" to now,
+                            "isDeleted" to "FALSE",
+                            "_dk" to dateKey
                         )
-
-                        val stkSeq = baseStkSeq + idx + 1L
-                        val stkId = scopedDocId("STK", branchId, dateKey, stkSeq)
-                        val saleNote = if (factor > 1) {
-                            "Penjualan $trxId ($qty $unitName = $baseQty ${prod.unit})"
-                        } else {
-                            "Penjualan $trxId"
-                        }
-                        stockLogWrites.add(
-                            db.collection("stock_logs").document(stkId) to mapOf(
-                                "id" to stkId,
-                                "clientId" to "$clientId-${prod.id}",
-                                "branchId" to branchId,
-                                "branchName" to branchName,
-                                "productId" to prod.id,
-                                "productName" to prod.name,
-                                "sku" to prod.sku,
-                                "type" to "SALE",
-                                "qtyChange" to -baseQty,
-                                "stockBefore" to stockBefore,
-                                "stockAfter" to stockAfter,
-                                "referenceId" to trxId,
-                                "notes" to saleNote,
-                                "createdBy" to cashierUsername,
-                                "createdAt" to now,
-                                "updatedAt" to now,
-                                "isDeleted" to "FALSE",
-                                "_dk" to dateKey
-                            )
-                        )
-                    }
-
-                    val combinedDiscount = discountAmount + redeemDiscountAmount
-                    val grandTotal = (subtotal - combinedDiscount + taxAmount).coerceAtLeast(0.0)
-                    if (cleanPaymentMethod == "TUNAI" && amountPaid < grandTotal) {
-                        throw ApiException("Jumlah bayar tunai kurang dari total transaksi.", code = "VALIDATION")
-                    }
-                    val changeAmount = if (cleanPaymentMethod == "TUNAI") {
-                        (amountPaid - grandTotal).coerceAtLeast(0.0)
-                    } else 0.0
-
-                    val pointsPerAmount = storeSettings.pointsPerAmount
-                    val pointsBefore = targetCustomer?.loyaltyPoints ?: 0
-                    val earnedPoints = if (targetCustomer != null && pointsPerAmount > 0.0) {
-                        floor(grandTotal / pointsPerAmount).toInt().coerceAtLeast(0)
-                    } else 0
-                    val pointsAfter = if (targetCustomer != null) {
-                        (pointsBefore - redeemPoints).coerceAtLeast(0) + earnedPoints
-                    } else 0
-                    val hasPointSnap = targetCustomer != null
-
-                    val resolvedCustomerName = targetCustomer?.name ?: customerName
-                    val itemsJson = FirestoreMappers.encodeItemsToJson(normalizedItems)
-
-                    val trxData = mapOf(
-                        "id" to trxId,
-                        "clientId" to clientId,
-                        "branchId" to branchId,
-                        "branchName" to branchName,
-                        "businessDate" to activeBusinessDate,
-                        "invoiceNumber" to trxId,
-                        "trxDate" to trxDate,
-                        "shiftId" to shiftId,
-                        "cashierId" to cashierId.ifBlank { cashierUsername },
-                        "cashierUsername" to cashierUsername,
-                        "cashierName" to resolvedCashierName,
-                        "customerId" to customerId,
-                        "customerName" to resolvedCustomerName,
-                        "itemsJson" to itemsJson,
-                        "subtotal" to subtotal,
-                        "discountAmount" to combinedDiscount,
-                        "manualDiscountAmount" to discountAmount,
-                        "redeemPoints" to if (hasPointSnap) redeemPoints else 0,
-                        "redeemDiscountAmount" to if (hasPointSnap) redeemDiscountAmount else 0.0,
-                        "pointValue" to redeemPointValue,
-                        "pointsBefore" to pointsBefore,
-                        "pointsEarned" to earnedPoints,
-                        "pointsAfter" to pointsAfter,
-                        "hasPointSnapshot" to FirestoreMappers.boolToFlag(hasPointSnap),
-                        "taxAmount" to taxAmount,
-                        "grandTotal" to grandTotal,
-                        "totalCost" to totalCost,
-                        "paymentMethod" to cleanPaymentMethod,
-                        "amountPaid" to amountPaid,
-                        "changeAmount" to changeAmount,
-                        "status" to "COMPLETED",
-                        "voidReason" to "",
-                        "notes" to cleanNotes,
-                        "createdAt" to now,
-                        "updatedAt" to now,
-                        "isDeleted" to "FALSE",
-                        "_dk" to dateKey
                     )
+                }
 
-                    // 4. ALL WRITES AFTER READS
-                    tx.set(trxCounterRef, mapOf("count" to nextTrxSeq, "seq" to nextTrxSeq, "updatedAt" to now), SetOptions.merge())
-                    tx.set(
-                        stkCounterRef,
-                        mapOf(
-                            "count" to (baseStkSeq + cartItems.size),
-                            "seq" to (baseStkSeq + cartItems.size),
-                            "updatedAt" to now
-                        ),
-                        SetOptions.merge()
-                    )
-                    productsMap.forEach { (pid, updatedProd) ->
-                        if (branchId.isNotBlank()) {
-                            tx.update(branchStockRefs[pid]!!, mapOf("stock" to updatedProd.stock, "updatedAt" to now))
-                        } else {
-                            tx.update(productRefs[pid]!!, mapOf("stock" to updatedProd.stock, "updatedAt" to now))
-                        }
-                    }
-                    stockLogWrites.forEach { (ref, data) ->
-                        tx.set(ref, data)
-                    }
-                    val updatedCustomer = if (targetCustomer != null && customerRef != null) {
-                        val nextSpent = targetCustomer.totalSpent + grandTotal
-                        val nextTxCount = targetCustomer.transactionCount + 1
-                        tx.update(
-                            customerRef,
+                val combinedDiscount = discountAmount + redeemDiscountAmount
+                val grandTotal = (subtotal - combinedDiscount + taxAmount).coerceAtLeast(0.0)
+                if (cleanPaymentMethod == "TUNAI" && amountPaid < grandTotal) {
+                    throw ApiException("Jumlah bayar tunai kurang dari total transaksi.", code = "VALIDATION")
+                }
+                val changeAmount = if (cleanPaymentMethod == "TUNAI") {
+                    (amountPaid - grandTotal).coerceAtLeast(0.0)
+                } else 0.0
+
+                val pointsPerAmount = storeSettings.pointsPerAmount
+                val pointsBefore = targetCustomer?.loyaltyPoints ?: 0
+                val earnedPoints = if (targetCustomer != null && pointsPerAmount > 0.0) {
+                    floor(grandTotal / pointsPerAmount).toInt().coerceAtLeast(0)
+                } else 0
+                val pointsAfter = if (targetCustomer != null) {
+                    (pointsBefore - redeemPoints).coerceAtLeast(0) + earnedPoints
+                } else 0
+                val hasPointSnap = targetCustomer != null
+
+                val resolvedCustomerName = targetCustomer?.name ?: customerName
+                val itemsJson = FirestoreMappers.encodeItemsToJson(normalizedItems)
+
+                val trxData = mapOf(
+                    "id" to trxId,
+                    "clientId" to clientId,
+                    "branchId" to branchId,
+                    "branchName" to branchName,
+                    "businessDate" to activeBusinessDate,
+                    "invoiceNumber" to trxId,
+                    "trxDate" to trxDate,
+                    "shiftId" to shiftId,
+                    "cashierId" to cashierId.ifBlank { cashierUsername },
+                    "cashierUsername" to cashierUsername,
+                    "cashierName" to resolvedCashierName,
+                    "customerId" to customerId,
+                    "customerName" to resolvedCustomerName,
+                    "itemsJson" to itemsJson,
+                    "subtotal" to subtotal,
+                    "discountAmount" to combinedDiscount,
+                    "manualDiscountAmount" to discountAmount,
+                    "redeemPoints" to if (hasPointSnap) redeemPoints else 0,
+                    "redeemDiscountAmount" to if (hasPointSnap) redeemDiscountAmount else 0.0,
+                    "pointValue" to redeemPointValue,
+                    "pointsBefore" to pointsBefore,
+                    "pointsEarned" to earnedPoints,
+                    "pointsAfter" to pointsAfter,
+                    "hasPointSnapshot" to FirestoreMappers.boolToFlag(hasPointSnap),
+                    "taxAmount" to taxAmount,
+                    "grandTotal" to grandTotal,
+                    "totalCost" to totalCost,
+                    "paymentMethod" to cleanPaymentMethod,
+                    "amountPaid" to amountPaid,
+                    "changeAmount" to changeAmount,
+                    "status" to "COMPLETED",
+                    "voidReason" to "",
+                    "notes" to cleanNotes,
+                    "createdAt" to now,
+                    "updatedAt" to now,
+                    "isDeleted" to "FALSE",
+                    "_dk" to dateKey
+                )
+
+                // 4. SINGLE ATOMIC WRITEBATCH WITH SERVER-SIDE FieldValue.increment (safe for concurrent cashiers)
+                val ops = mutableListOf<(WriteBatch) -> Unit>()
+                requestedQtyMap.forEach { (pid, reqQty) ->
+                    val targetRef = if (branchId.isNotBlank()) branchStockRefs[pid]!! else productRefs[pid]!!
+                    ops.add { b ->
+                        b.update(
+                            targetRef,
                             mapOf(
-                                "points" to pointsAfter,
-                                "totalSpent" to nextSpent,
-                                "transactionCount" to nextTxCount,
+                                "stock" to FieldValue.increment(-reqQty.toLong()),
                                 "updatedAt" to now
                             )
                         )
-                        targetCustomer.copy(
-                            loyaltyPoints = pointsAfter,
-                            totalSpent = nextSpent,
-                            transactionCount = nextTxCount
+                    }
+                }
+                stockLogWrites.forEach { (ref, data) ->
+                    ops.add { b -> b.set(ref, data) }
+                }
+                val updatedCustomer = if (targetCustomer != null && customerRef != null) {
+                    val pointsDelta = (earnedPoints - redeemPoints).toLong()
+                    val nextSpent = targetCustomer.totalSpent + grandTotal
+                    val nextTxCount = targetCustomer.transactionCount + 1
+                    ops.add { b ->
+                        b.update(
+                            customerRef,
+                            mapOf(
+                                "points" to FieldValue.increment(pointsDelta),
+                                "totalSpent" to FieldValue.increment(grandTotal),
+                                "transactionCount" to FieldValue.increment(1L),
+                                "updatedAt" to now
+                            )
                         )
-                    } else null
-
-                    tx.set(db.collection("transactions").document(trxId), trxData)
-
-                    val createdTx = Transaction(
-                        id = trxId,
-                        clientId = clientId,
-                        branchId = branchId,
-                        branchName = branchName,
-                        businessDate = activeBusinessDate,
-                        invoiceNumber = trxId,
-                        shiftId = shiftId,
-                        cashierId = cashierId.ifBlank { cashierUsername },
-                        cashierName = resolvedCashierName,
-                        customerId = customerId,
-                        customerName = resolvedCustomerName,
-                        items = normalizedItems,
-                        subtotal = subtotal,
-                        discountAmount = discountAmount,
-                        taxAmount = taxAmount,
-                        grandTotal = grandTotal,
-                        paymentMethod = cleanPaymentMethod,
-                        amountPaid = amountPaid,
-                        changeAmount = changeAmount,
-                        status = "COMPLETED",
-                        notes = cleanNotes,
-                        createdAt = now,
-                        isPendingSync = false,
-                        customerPointsBefore = if (hasPointSnap) pointsBefore else null,
-                        customerPointsRedeemed = if (hasPointSnap) redeemPoints else null,
-                        redeemDiscountAmount = if (hasPointSnap) redeemDiscountAmount else 0.0,
-                        customerPointsEarned = if (hasPointSnap) earnedPoints else null,
-                        customerPointsAfter = if (hasPointSnap) pointsAfter else null
+                    }
+                    targetCustomer.copy(
+                        loyaltyPoints = pointsAfter,
+                        totalSpent = nextSpent,
+                        transactionCount = nextTxCount
                     )
+                } else null
 
-                    CreateTxResult(
-                        transaction = createdTx,
-                        updatedProducts = productsMap.values.toList(),
-                        updatedCustomer = updatedCustomer,
-                        queuedOffline = false
-                    )
-                }.await()
+                val trxDocRef = db.collection("transactions").document(trxId)
+                ops.add { b -> b.set(trxDocRef, trxData) }
+
+                commitBatchOperations(ops)
+
+                val createdTx = Transaction(
+                    id = trxId,
+                    clientId = clientId,
+                    branchId = branchId,
+                    branchName = branchName,
+                    businessDate = activeBusinessDate,
+                    invoiceNumber = trxId,
+                    shiftId = shiftId,
+                    cashierId = cashierId.ifBlank { cashierUsername },
+                    cashierName = resolvedCashierName,
+                    customerId = customerId,
+                    customerName = resolvedCustomerName,
+                    items = normalizedItems,
+                    subtotal = subtotal,
+                    discountAmount = discountAmount,
+                    taxAmount = taxAmount,
+                    grandTotal = grandTotal,
+                    paymentMethod = cleanPaymentMethod,
+                    amountPaid = amountPaid,
+                    changeAmount = changeAmount,
+                    status = "COMPLETED",
+                    notes = cleanNotes,
+                    createdAt = now,
+                    isPendingSync = false,
+                    customerPointsBefore = if (hasPointSnap) pointsBefore else null,
+                    customerPointsRedeemed = if (hasPointSnap) redeemPoints else null,
+                    redeemDiscountAmount = if (hasPointSnap) redeemDiscountAmount else 0.0,
+                    customerPointsEarned = if (hasPointSnap) earnedPoints else null,
+                    customerPointsAfter = if (hasPointSnap) pointsAfter else null
+                )
+
+                return CreateTxResult(
+                    transaction = createdTx,
+                    updatedProducts = productsMap.values.toList(),
+                    updatedCustomer = updatedCustomer,
+                    queuedOffline = false
+                )
             } catch (t: Throwable) {
                 val mapped = mapFirestoreException(t)
                 if (!mapped.isNetworkError) throw mapped
@@ -3275,6 +3463,7 @@ class PosRepository(
                     "clientId" to "$clientId-${prod.id}",
                     "branchId" to branchId,
                     "branchName" to branchName,
+                    "businessDate" to businessDate,
                     "productId" to prod.id,
                     "productName" to prod.name,
                     "sku" to prod.sku,
@@ -3502,7 +3691,7 @@ class PosRepository(
                 val matchBranch = matchesBranchFilter(t.branchId, effectiveBranch)
                 val matchStatus = st.isBlank() || t.status.equals(st, ignoreCase = true)
                 val matchShift = if (shiftValues.isEmpty()) true else t.shiftId in shiftValues
-                val tComp = FormatUtils.toComparableDateKey(t.createdAt)
+                val tComp = FormatUtils.toComparableDateKey(t.businessDate.ifBlank { t.createdAt })
                 val matchFrom = fromComp.isBlank() || tComp.isBlank() || tComp >= fromComp
                 val matchTo = toComp.isBlank() || tComp.isBlank() || tComp <= toComp
                 val matchKw = kw.isBlank() ||
@@ -3547,10 +3736,14 @@ class PosRepository(
         }
 
         val now = FormatUtils.nowJakartaTimestamp()
-        val dateKey = FormatUtils.todayDateKey()
         val actor = currentUsername()
         val fallbackBranchId = activeBranchId()
         val fallbackBranchName = activeBranchName()
+        val preTrxSnap = runCatching { db.collection("transactions").document(id).getSmart(true) }.getOrNull()
+        val preTrxBranchId = preTrxSnap?.data?.str("branchId").orEmpty().ifBlank { fallbackBranchId }
+        val activeDayForVoid = requireActiveOpenStoreDay(preTrxBranchId, true)
+        val voidBusinessDate = activeDayForVoid.businessDate
+        val dateKey = businessDateKey(voidBusinessDate)
 
         try {
             return db.runTransaction { tx ->
@@ -3646,6 +3839,7 @@ class PosRepository(
                             "clientId" to "",
                             "branchId" to targetBranchId,
                             "branchName" to targetBranchName,
+                            "businessDate" to voidBusinessDate,
                             "productId" to prod.id,
                             "productName" to prod.name,
                             "sku" to prod.sku,
@@ -3870,14 +4064,10 @@ class PosRepository(
         val createdBy = existingDoc?.data?.str("createdBy").orEmpty().ifBlank { actor }
         val resolvedBranchId = existingDoc?.data?.str("branchId").orEmpty().ifBlank { branchId }
         val resolvedBranchName = existingDoc?.data?.str("branchName").orEmpty().ifBlank { branchName }
+        val activeOpenDay = requireActiveOpenStoreDay(resolvedBranchId, isOnline)
         val existingBizDate = existingDoc?.data?.str("businessDate").orEmpty()
-        val resolvedBusinessDate = if (existingBizDate.isNotBlank()) {
-            existingBizDate
-        } else {
-            val openDay = resolveActiveOpenStoreDay(resolvedBranchId, isOnline)
-            openDay?.businessDate?.takeIf { it.isNotBlank() }
-                ?: FormatUtils.toApiDateKey(normalizedDate).ifBlank { FormatUtils.todayApiDate() }
-        }
+        val resolvedBusinessDate = existingBizDate.ifBlank { activeOpenDay.businessDate }
+        val resolvedDk = businessDateKey(resolvedBusinessDate)
         val lockedDay = resolveLockedStoreDayByDate(resolvedBranchId, resolvedBusinessDate, isOnline)
         if (lockedDay != null && !isCurrentOwner()) {
             throw ApiException(
@@ -3900,7 +4090,7 @@ class PosRepository(
             "createdAt" to createdAt,
             "updatedAt" to now,
             "isDeleted" to "FALSE",
-            "_dk" to dk
+            "_dk" to resolvedDk
         )
         val ref = db.collection("expenses").document(docId)
         val task = ref.set(data, SetOptions.merge())
@@ -3929,6 +4119,9 @@ class PosRepository(
 
     suspend fun deleteExpense(id: String, isOnline: Boolean = true) {
         requireAdmin()
+        val existingForSod = runCatching { db.collection("expenses").document(id).getSmart(isOnline) }.getOrNull()
+        val expBranchId = existingForSod?.data?.str("branchId").orEmpty().ifBlank { activeBranchId() }
+        requireActiveOpenStoreDay(expBranchId, isOnline)
         if (!isCurrentOwner()) {
             val existing = runCatching { db.collection("expenses").document(id).getSmart(isOnline) }.getOrNull()
             if (existing != null && existing.exists()) {
@@ -4001,8 +4194,21 @@ class PosRepository(
             else -> emptyList()
         }
 
+        val productCostMap = HashMap<String, Double>(prodDocs.size)
+        prodDocs.forEach { pDoc ->
+            val pData = pDoc.data ?: return@forEach
+            val pid = pData.str("id").ifBlank { pDoc.id }
+            val cost = pData.dbl("costPrice", 0.0)
+            if (pid.isNotBlank() && cost > 0.0 && (!pDoc.isSoftDeleted() || !productCostMap.containsKey(pid))) {
+                productCostMap[pid] = cost
+            }
+        }
+
         var totalRevenue = 0.0
         var totalCost = 0.0
+        var totalCollected = 0.0
+        var totalDiscount = 0.0
+        var totalTax = 0.0
         var txCount = 0
 
         val paymentTotals = linkedMapOf(
@@ -4034,18 +4240,38 @@ class PosRepository(
             if (!matchesBranchFilter(d.str("branchId"), effectiveBranch)) return@forEach
 
             if (fromComp.isNotBlank() || toComp.isNotBlank()) {
-                val trxComp = FormatUtils.toComparableDateKey(d.str("trxDate").ifBlank { d.str("createdAt") })
+                val trxComp = FormatUtils.toComparableDateKey(
+                    d.str("businessDate").ifBlank { d.str("trxDate").ifBlank { d.str("createdAt") } }
+                )
                 if (fromComp.isNotBlank() && trxComp.isNotBlank() && trxComp < fromComp) return@forEach
                 if (toComp.isNotBlank() && trxComp.isNotBlank() && trxComp > toComp) return@forEach
             }
 
             val gt = d.dbl("grandTotal", 0.0)
             val parsedItems = FirestoreMappers.parseItemsFromMap(d)
-            val tc = d.dbl("totalCost", 0.0).let { stored ->
-                if (stored > 0.0) stored else parsedItems.sumOf { it.costPrice * it.resolvedBaseQty }
+            val txOmset = if (parsedItems.isNotEmpty()) {
+                parsedItems.sumOf { item ->
+                    if (item.subtotal > 0.0 || item.price <= 0.0) item.subtotal else (item.qty * item.price)
+                }
+            } else {
+                d.dbl("subtotal", gt).let { if (it > 0.0) it else gt }
             }
-            totalRevenue += gt
+            val tc = if (parsedItems.isNotEmpty()) {
+                parsedItems.sumOf { item ->
+                    val unitCost = if (item.costPrice > 0.0) item.costPrice else (productCostMap[item.productId] ?: 0.0)
+                    unitCost * item.resolvedBaseQty
+                }
+            } else {
+                d.dbl("totalCost", 0.0)
+            }
+            val disc = d.dbl("discountAmount", 0.0)
+            val txTax = d.dbl("taxAmount", 0.0)
+
+            totalRevenue += txOmset
             totalCost += tc
+            totalCollected += gt
+            totalDiscount += disc
+            totalTax += txTax
             txCount++
 
             val pm = d.str("paymentMethod", "TUNAI").uppercase().ifBlank { "TUNAI" }
@@ -4169,6 +4395,9 @@ class PosRepository(
             totalExpenses = totalExpenses,
             totalStockSpend = totalStockSpend,
             netProfit = netProfit,
+            totalCollected = totalCollected,
+            totalDiscount = totalDiscount,
+            totalTax = totalTax,
             transactionCount = txCount,
             avgBasketSize = avgBasketSize,
             paymentBreakdown = breakdown,
@@ -4262,12 +4491,16 @@ class PosRepository(
         )
         val aggByBranch = branches.associate { it.id to BranchAgg() }.toMutableMap()
 
+        val masterCostMap = activeMasterProducts.associate { it.id to it.costPrice }
+
         trxDocs.forEach { doc ->
             val d = doc.data ?: return@forEach
             if (d.flag("isDeleted", false)) return@forEach
             if (!d.str("status", "COMPLETED").equals("COMPLETED", ignoreCase = true)) return@forEach
             if (fromComp.isNotBlank() || toComp.isNotBlank()) {
-                val trxComp = FormatUtils.toComparableDateKey(d.str("trxDate").ifBlank { d.str("createdAt") })
+                val trxComp = FormatUtils.toComparableDateKey(
+                    d.str("businessDate").ifBlank { d.str("trxDate").ifBlank { d.str("createdAt") } }
+                )
                 if (fromComp.isNotBlank() && trxComp.isNotBlank() && trxComp < fromComp) return@forEach
                 if (toComp.isNotBlank() && trxComp.isNotBlank() && trxComp > toComp) return@forEach
             }
@@ -4275,11 +4508,23 @@ class PosRepository(
             val agg = aggByBranch[bid] ?: return@forEach
             val parsedItems = FirestoreMappers.parseItemsFromMap(d)
             val gt = d.dbl("grandTotal", 0.0)
-            val tc = d.dbl("totalCost", 0.0).let { stored ->
-                if (stored > 0.0) stored else parsedItems.sumOf { it.costPrice * it.resolvedBaseQty }
+            val txOmset = if (parsedItems.isNotEmpty()) {
+                parsedItems.sumOf { item ->
+                    if (item.subtotal > 0.0 || item.price <= 0.0) item.subtotal else (item.qty * item.price)
+                }
+            } else {
+                d.dbl("subtotal", gt).let { if (it > 0.0) it else gt }
+            }
+            val tc = if (parsedItems.isNotEmpty()) {
+                parsedItems.sumOf { item ->
+                    val unitCost = if (item.costPrice > 0.0) item.costPrice else (masterCostMap[item.productId] ?: 0.0)
+                    unitCost * item.resolvedBaseQty
+                }
+            } else {
+                d.dbl("totalCost", 0.0)
             }
             agg.txCount++
-            agg.revenue += gt
+            agg.revenue += txOmset
             agg.cost += tc
         }
 
@@ -4644,6 +4889,7 @@ class PosRepository(
         isOnline: Boolean
     ): Supplier {
         requireOwner()
+        requireActiveOpenStoreDay(activeBranchId(), isOnline)
         val cleanName = name.trim()
         val cleanPhone = phone.trim()
         val cleanAddress = address.trim()
@@ -4721,6 +4967,7 @@ class PosRepository(
         isOnline: Boolean
     ): Supplier {
         requireOwner()
+        requireActiveOpenStoreDay(activeBranchId(), isOnline)
         if (supplierId.isBlank()) {
             throw ApiException("ID supplier tidak valid.", code = "VALIDATION")
         }
@@ -4750,6 +4997,7 @@ class PosRepository(
 
     suspend fun deleteSupplier(id: String, isOnline: Boolean) {
         requireOwner()
+        requireActiveOpenStoreDay(activeBranchId(), isOnline)
         try {
             val task = db.collection("suppliers").document(id).update(
                 mapOf(
@@ -4822,7 +5070,7 @@ class PosRepository(
         }
         val cleanSupplierId = supplierId.trim()
         val cleanInvoiceNumber = invoiceNumber.trim()
-        val cleanInvoiceDate = invoiceDate.trim().ifBlank { FormatUtils.todayApiDate() }
+        val rawInvoiceDate = invoiceDate.trim()
         val cleanNotes = notes.trim()
         val isTempo = paymentStatusInput.equals("TEMPO", ignoreCase = true) ||
             paymentStatusInput.equals("UNPAID", ignoreCase = true) ||
@@ -4872,13 +5120,16 @@ class PosRepository(
         }
 
         val now = FormatUtils.nowJakartaTimestamp()
-        val dateKey = FormatUtils.todayDateKey()
-        val invCompDate = FormatUtils.toComparableDateKey(cleanInvoiceDate).ifBlank { dateKey }
         val clientId = FormatUtils.generateClientId()
         val actor = currentUsername()
         val branch = activeBranch()
         val branchId = activeBranchId()
         val branchName = activeBranchName()
+        val activeDay = requireActiveOpenStoreDay(branchId, true)
+        val activeBusinessDate = activeDay.businessDate
+        val cleanInvoiceDate = rawInvoiceDate.ifBlank { activeBusinessDate }
+        val dateKey = businessDateKey(activeBusinessDate)
+        val invCompDate = FormatUtils.toComparableDateKey(cleanInvoiceDate).ifBlank { dateKey }
         val clusterId = branch?.clusterId?.trim().orEmpty()
         val cachedCluster = localStore.getCachedPriceClusters().firstOrNull { it.id == clusterId && it.isActive }
 
@@ -5027,6 +5278,7 @@ class PosRepository(
                             "clientId" to "$clientId-${prod.id}-$idx",
                             "branchId" to branchId,
                             "branchName" to branchName,
+                            "businessDate" to activeBusinessDate,
                             "productId" to prod.id,
                             "productName" to prod.name,
                             "sku" to prod.sku,
@@ -5048,6 +5300,7 @@ class PosRepository(
                             id = stkId,
                             branchId = branchId,
                             branchName = branchName,
+                            businessDate = activeBusinessDate,
                             productId = prod.id,
                             productName = prod.name,
                             sku = prod.sku,
@@ -5289,6 +5542,7 @@ class PosRepository(
         isOnline: Boolean = true
     ): PaySupplierDebtResult {
         requireOwner()
+        val activePayDay = requireActiveOpenStoreDay(activeBranchId(), isOnline)
         if (!isOnline) {
             throw ApiException(
                 "Pelunasan hutang supplier membutuhkan koneksi internet agar status faktur sinkron dengan server.",
@@ -5296,8 +5550,9 @@ class PosRepository(
                 isNetworkError = true
             )
         }
+        val activePayBusinessDate = activePayDay.businessDate
         val cleanInvoiceId = invoiceId.trim()
-        val cleanPaymentDate = paymentDate.trim().ifBlank { FormatUtils.todayApiDate() }
+        val cleanPaymentDate = paymentDate.trim().ifBlank { activePayBusinessDate }
         val cleanMethod = paymentMethod.trim().uppercase().ifBlank { "TUNAI" }
         val cleanNotes = notes.trim()
 
@@ -5309,7 +5564,7 @@ class PosRepository(
         }
 
         val now = FormatUtils.nowJakartaTimestamp()
-        val dateKey = FormatUtils.todayDateKey()
+        val dateKey = businessDateKey(activePayBusinessDate)
         val payCompDate = FormatUtils.toComparableDateKey(cleanPaymentDate).ifBlank { dateKey }
         val actor = currentUsername()
         val clientId = FormatUtils.generateClientId()
@@ -5517,7 +5772,7 @@ class PosRepository(
         }
         val cleanSupplierId = supplierId.trim()
         val cleanInvoiceId = invoiceId.trim()
-        val cleanReturnDate = returnDate.trim().ifBlank { FormatUtils.todayApiDate() }
+        val rawReturnDate = returnDate.trim()
         val cleanReason = reason.trim()
         val cleanNotes = notes.trim()
         if (cleanSupplierId.isBlank()) {
@@ -5573,13 +5828,16 @@ class PosRepository(
         }
 
         val now = FormatUtils.nowJakartaTimestamp()
-        val dateKey = FormatUtils.todayDateKey()
-        val retCompDate = FormatUtils.toComparableDateKey(cleanReturnDate).ifBlank { dateKey }
         val actor = currentUsername()
         val clientId = FormatUtils.generateClientId()
         val branch = activeBranch()
         val branchId = activeBranchId()
         val branchName = activeBranchName()
+        val activeDay = requireActiveOpenStoreDay(branchId, true)
+        val activeBusinessDate = activeDay.businessDate
+        val cleanReturnDate = rawReturnDate.ifBlank { activeBusinessDate }
+        val dateKey = businessDateKey(activeBusinessDate)
+        val retCompDate = FormatUtils.toComparableDateKey(cleanReturnDate).ifBlank { dateKey }
         val clusterId = branch?.clusterId?.trim().orEmpty()
         val cachedCluster = localStore.getCachedPriceClusters().firstOrNull { it.id == clusterId && it.isActive }
         val expTag = branchCodeTag(branchId)
@@ -5741,6 +5999,7 @@ class PosRepository(
                             "clientId" to "$clientId-${prod.id}-$idx",
                             "branchId" to branchId,
                             "branchName" to branchName,
+                            "businessDate" to activeBusinessDate,
                             "productId" to prod.id,
                             "productName" to prod.name,
                             "sku" to prod.sku,
@@ -5762,6 +6021,7 @@ class PosRepository(
                             id = stkId,
                             branchId = branchId,
                             branchName = branchName,
+                            businessDate = activeBusinessDate,
                             productId = prod.id,
                             productName = prod.name,
                             sku = prod.sku,
@@ -6020,6 +6280,9 @@ class PosRepository(
         val branch = currentActiveBranch ?: dcBranch
         val branchId = dcBranch.id
         val branchName = dcBranch.name
+        val activeImportDay = requireActiveOpenStoreDay(branchId, true)
+        val activeBusinessDate = activeImportDay.businessDate
+        val importDateKey = businessDateKey(activeBusinessDate)
 
         try {
             val prodSnap = db.collection("products").getSmart(true)
@@ -6279,17 +6542,18 @@ class PosRepository(
             }
 
             if (stockLogEntries.isNotEmpty()) {
-                val stkCounterRef = db.collection("_counters").document(scopedCounterDocId("STK", branchId, dateKey))
+                val stkCounterRef = db.collection("_counters").document(scopedCounterDocId("STK", branchId, importDateKey))
                 val stkSnap = stkCounterRef.get().await()
                 val baseStkSeq = readCounterSeq(stkSnap)
                 stockLogEntries.forEachIndexed { idx, (prod, qty) ->
-                    val stkId = scopedDocId("STK", branchId, dateKey, baseStkSeq + idx + 1L)
+                    val stkId = scopedDocId("STK", branchId, importDateKey, baseStkSeq + idx + 1L)
                     operations.add(
                         db.collection("stock_logs").document(stkId) to mapOf(
                             "id" to stkId,
                             "clientId" to FormatUtils.generateClientId(),
                             "branchId" to branchId,
                             "branchName" to branchName,
+                            "businessDate" to activeBusinessDate,
                             "productId" to prod.id,
                             "productName" to prod.name,
                             "sku" to prod.sku,
@@ -6303,7 +6567,7 @@ class PosRepository(
                             "createdAt" to now,
                             "updatedAt" to now,
                             "isDeleted" to "FALSE",
-                            "_dk" to dateKey
+                            "_dk" to importDateKey
                         )
                     )
                 }
@@ -6510,6 +6774,27 @@ class PosRepository(
         branchId: String = activeBranchId(),
         isOnline: Boolean = true
     ): StoreDay? {
+        // Fast path: check single cached active store_day doc first (1 doc read instead of branch history scan)
+        val cachedDay = localStore.getActiveStoreDay(branchId)
+        val cachedDate = cachedDay?.businessDate?.trim().orEmpty()
+        if (branchId.isNotBlank() && cachedDate.isNotBlank()) {
+            val fastSnap = runCatching {
+                db.collection("store_days")
+                    .document(storeDayDocId(branchId, cachedDate))
+                    .getSmart(isOnline)
+            }.getOrNull()
+            if (fastSnap != null && fastSnap.exists() && !fastSnap.isSoftDeleted()) {
+                val sd = FirestoreMappers.toStoreDay(fastSnap)
+                if (sd.branchId == branchId &&
+                    sd.sodStatus.equals("OPEN", ignoreCase = true) &&
+                    !sd.isLocked
+                ) {
+                    localStore.saveActiveStoreDay(sd, branchId)
+                    return sd
+                }
+            }
+        }
+
         val docs = runCatching {
             if (branchId.isNotBlank()) {
                 db.collection("store_days").whereEqualTo("branchId", branchId).getSmart(isOnline).documents
@@ -6563,6 +6848,19 @@ class PosRepository(
             .firstOrNull { it.businessDate == businessDate && it.isLocked }
     }
 
+    private fun businessDateKey(businessDate: String): String =
+        FormatUtils.toComparableDateKey(businessDate).ifBlank { FormatUtils.todayDateKey() }
+
+    private suspend fun resolveBranchBusinessDateOrFallback(
+        branchId: String,
+        fallbackBusinessDate: String,
+        isOnline: Boolean
+    ): String {
+        val openDay = if (branchId.isNotBlank()) resolveActiveOpenStoreDay(branchId, isOnline) else null
+        return openDay?.businessDate?.takeIf { it.isNotBlank() }
+            ?: fallbackBusinessDate.ifBlank { FormatUtils.todayApiDate() }
+    }
+
     private suspend fun requireActiveOpenStoreDay(branchId: String, isOnline: Boolean): StoreDay {
         val activeDay = resolveActiveOpenStoreDay(branchId, isOnline)
         if (activeDay != null && activeDay.isOpenForBusiness) {
@@ -6572,12 +6870,12 @@ class PosRepository(
         val lockedToday = resolveLockedStoreDayByDate(branchId, today, isOnline)
         if (lockedToday != null) {
             throw ApiException(
-                "Hari bisnis ${FormatUtils.apiDateToDisplay(today)} sudah ditutup (EOD Lock). Hubungi Owner untuk membuka ulang atau jalankan SOD hari baru.",
+                "Hari bisnis ${FormatUtils.apiDateToDisplay(today)} sudah ditutup (EOD Lock). Semua transaksi & aktivitas toko terkunci sampai SOD hari berikutnya dibuka (hanya preview & ekspor laporan yang dapat diakses).",
                 code = "EOD_LOCKED"
             )
         }
         throw ApiException(
-            "Toko belum dibuka (Start of Day / SOD) untuk cabang ini. Jalankan SOD terlebih dahulu.",
+            "Toko belum dibuka (Start of Day / SOD) untuk cabang ini. Semua aktivitas operasional terkunci — jalankan SOD terlebih dahulu (hanya preview & ekspor laporan yang dapat diakses).",
             code = "SOD_REQUIRED"
         )
     }
@@ -6670,7 +6968,7 @@ class PosRepository(
         val openDay = requireActiveOpenStoreDay(branchId, isOnline)
         val actor = currentUsername()
         val now = FormatUtils.nowJakartaTimestamp()
-        val dateKey = FormatUtils.todayDateKey()
+        val dateKey = businessDateKey(openDay.businessDate)
         val clientId = FormatUtils.generateClientId()
         val cleanRef = referenceNo.trim()
         val cleanNotes = notes.trim()
@@ -7029,7 +7327,7 @@ class PosRepository(
             ?.filterNot { it.isSoftDeleted() }
             ?: emptyList()
 
-        val dayTxRecords: List<Pair<Transaction, Double>> = if (trxDocs != null) {
+        val matchedDayTxs: List<Pair<Transaction, Double>> = if (trxDocs != null) {
             allBranchTxDocs.mapNotNull { doc ->
                 val txObj = FirestoreMappers.toTransaction(doc)
                 val matchesBizDate = txObj.businessDate == bizDate ||
@@ -7037,8 +7335,7 @@ class PosRepository(
                     (txObj.shiftId.isNotBlank() && txObj.shiftId in dayShiftIds)
                 if (!matchesBizDate) return@mapNotNull null
                 val storedCost = doc.data?.dbl("totalCost", 0.0) ?: 0.0
-                val resolvedCost = if (storedCost > 0.0) storedCost else txObj.items.sumOf { it.costPrice * it.resolvedBaseQty }
-                txObj to resolvedCost
+                txObj to storedCost
             }
         } else {
             localStore.getCachedTransactions(resolvedBranchId)
@@ -7047,19 +7344,56 @@ class PosRepository(
                         (txObj.businessDate.isBlank() && FormatUtils.toApiDateKey(txObj.createdAt) == bizDate) ||
                         (txObj.shiftId.isNotBlank() && txObj.shiftId in dayShiftIds)
                 }
-                .map { txObj -> txObj to txObj.items.sumOf { it.costPrice * it.resolvedBaseQty } }
+                .map { txObj -> txObj to 0.0 }
+        }
+
+        // Build master product cost map only if any item has costPrice == 0 (parallel batch read for missing IDs)
+        val eodCostMap = localStore.getCachedProducts()
+            .filter { it.costPrice > 0.0 }
+            .associate { it.id to it.costPrice }
+            .toMutableMap()
+        val missingCostProductIds = matchedDayTxs
+            .asSequence()
+            .flatMap { it.first.items.asSequence() }
+            .filter { it.costPrice <= 0.0 && it.productId.isNotBlank() }
+            .map { it.productId }
+            .distinct()
+            .toList()
+        if (missingCostProductIds.isNotEmpty() && isOnline) {
+            runCatching {
+                fetchDocumentsByIdsParallel("products", missingCostProductIds, isOnline = true)
+            }.getOrNull()?.forEach { (pid, pSnap) ->
+                val c = pSnap.data?.dbl("costPrice", 0.0) ?: 0.0
+                if (c > 0.0) eodCostMap[pid] = c
+            }
+        }
+
+        val dayTxRecords: List<Pair<Transaction, Double>> = matchedDayTxs.map { (txObj, storedCost) ->
+            val resolvedCost = if (txObj.items.isNotEmpty()) {
+                txObj.items.sumOf { item ->
+                    val unitCost = if (item.costPrice > 0.0) item.costPrice else (eodCostMap[item.productId] ?: 0.0)
+                    unitCost * item.resolvedBaseQty
+                }
+            } else storedCost
+            txObj to resolvedCost
         }
 
         val completedTxs = dayTxRecords.filter { it.first.status.equals("COMPLETED", ignoreCase = true) }
         val voidTxs = dayTxRecords.filter { it.first.status.equals("VOID", ignoreCase = true) }
 
-        val grossSales = completedTxs.sumOf { it.first.subtotal }
+        val grossSales = completedTxs.sumOf { (txObj, _) ->
+            if (txObj.items.isNotEmpty()) {
+                txObj.items.sumOf { item ->
+                    if (item.subtotal > 0.0 || item.price <= 0.0) item.subtotal else (item.qty * item.price)
+                }
+            } else txObj.subtotal
+        }
         val totalDiscount = completedTxs.sumOf { it.first.discountAmount }
         val totalRedeemDiscount = completedTxs.sumOf { it.first.redeemDiscountAmount }
         val totalTax = completedTxs.sumOf { it.first.taxAmount }
         val netSales = completedTxs.sumOf { it.first.grandTotal }
         val totalCost = completedTxs.sumOf { it.second }
-        val grossProfit = netSales - totalCost
+        val grossProfit = grossSales - totalCost
 
         var cashSales = 0.0
         var qrisSales = 0.0
@@ -7108,9 +7442,14 @@ class PosRepository(
                 db.collection("stock_logs").whereEqualTo("_dk", bizDateDk).getSmart(isOnline).documents
             }
             logsSnap.count { doc ->
-                !doc.isSoftDeleted() &&
-                    (FormatUtils.toApiDateKey(doc.data?.str("createdAt")) == bizDate ||
-                        doc.data?.str("_dk") == bizDateDk)
+                if (doc.isSoftDeleted()) return@count false
+                val logBiz = doc.data?.str("businessDate").orEmpty().trim()
+                if (logBiz.isNotBlank()) {
+                    logBiz == bizDate
+                } else {
+                    FormatUtils.toApiDateKey(doc.data?.str("createdAt")) == bizDate ||
+                        doc.data?.str("_dk") == bizDateDk
+                }
             }
         }.getOrDefault(0)
 
@@ -7572,6 +7911,7 @@ class PosRepository(
         if (!isCurrentDcManager() && srcId != activeBranchId()) {
             throw ApiException("Admin cabang hanya dapat mengirim transfer stok dari cabangnya sendiri.", code = "FORBIDDEN")
         }
+        val srcActiveDay = requireActiveOpenStoreDay(srcId, true)
         val validInputs = items.filter { it.qty > 0 }
         if (validInputs.isEmpty()) {
             throw ApiException("Pilih minimal 1 produk dengan jumlah transfer > 0.", code = "VALIDATION")
@@ -7581,8 +7921,8 @@ class PosRepository(
             .map { (pid, list) -> StockTransferItemInput(productId = pid, qty = list.sumOf { it.qty }) }
 
         val now = FormatUtils.nowJakartaTimestamp()
-        val dateKey = FormatUtils.todayDateKey()
-        val apiDate = FormatUtils.todayApiDate()
+        val apiDate = srcActiveDay.businessDate
+        val dateKey = businessDateKey(apiDate)
         val actor = currentUsername()
         val cleanNotes = notes.trim()
         val cleanType = transferType.trim().uppercase().ifBlank { "STANDARD" }
@@ -7590,199 +7930,221 @@ class PosRepository(
         val cleanSourcePoNum = sourcePoNumber.trim()
         val distinctIds = mergedInputs.map { it.productId }
 
+        val clientId = FormatUtils.generateClientId()
         return try {
-            val created = db.runTransaction { tx ->
-                val srcBranchRef = db.collection("branches").document(srcId)
-                val dstBranchRef = db.collection("branches").document(dstId)
-                val trfCounterRef = db.collection("_counters").document("TRF_$dateKey")
-                val prodRefs = distinctIds.associateWith { db.collection("products").document(it) }
-                val srcBsRefs = distinctIds.associateWith { db.collection("branch_stocks").document(branchStockDocId(srcId, it)) }
-                val dstBsRefs = distinctIds.associateWith { db.collection("branch_stocks").document(branchStockDocId(dstId, it)) }
-                val sourcePoRef = cleanSourcePoId.takeIf { it.isNotBlank() }?.let {
-                    db.collection("purchase_orders").document(it)
+            val srcBranchRef = db.collection("branches").document(srcId)
+            val dstBranchRef = db.collection("branches").document(dstId)
+            val srcBsDocIds = distinctIds.associateWith { branchStockDocId(srcId, it) }
+            val dstBsDocIds = distinctIds.associateWith { branchStockDocId(dstId, it) }
+            val srcBsRefs = srcBsDocIds.mapValues { (_, docId) -> db.collection("branch_stocks").document(docId) }
+            val dstBsRefs = dstBsDocIds.mapValues { (_, docId) -> db.collection("branch_stocks").document(docId) }
+            val sourcePoRef = cleanSourcePoId.takeIf { it.isNotBlank() }?.let {
+                db.collection("purchase_orders").document(it)
+            }
+
+            // PARALLEL PRE-READS (reduces 3*N sequential tx.get down to ~3 concurrent batch queries)
+            val pre = coroutineScope {
+                val srcBrDef = async { srcBranchRef.getSmart(true) }
+                val dstBrDef = async { dstBranchRef.getSmart(true) }
+                val prodDef = async { fetchDocumentsByIdsParallel("products", distinctIds, isOnline = true) }
+                val srcBsDef = async { fetchDocumentsByIdsParallel("branch_stocks", srcBsDocIds.values, isOnline = true) }
+                val dstBsDef = async { fetchDocumentsByIdsParallel("branch_stocks", dstBsDocIds.values, isOnline = true) }
+                val poDef = async { sourcePoRef?.getSmart(true) }
+                arrayOf(srcBrDef.await(), dstBrDef.await(), prodDef.await(), srcBsDef.await(), dstBsDef.await(), poDef.await())
+            }
+            val srcBranchSnap = pre[0] as DocumentSnapshot
+            val dstBranchSnap = pre[1] as DocumentSnapshot
+            @Suppress("UNCHECKED_CAST")
+            val prodSnaps = pre[2] as Map<String, DocumentSnapshot>
+            @Suppress("UNCHECKED_CAST")
+            val srcBsSnapsByDoc = pre[3] as Map<String, DocumentSnapshot>
+            @Suppress("UNCHECKED_CAST")
+            val dstBsSnapsByDoc = pre[4] as Map<String, DocumentSnapshot>
+            val sourcePoSnap = pre[5] as DocumentSnapshot?
+
+            if (!srcBranchSnap.exists() || srcBranchSnap.isSoftDeleted()) {
+                throw ApiException("Cabang asal tidak ditemukan.", code = "VALIDATION")
+            }
+            if (!dstBranchSnap.exists() || dstBranchSnap.isSoftDeleted()) {
+                throw ApiException("Cabang tujuan tidak ditemukan.", code = "VALIDATION")
+            }
+            val srcBranch = FirestoreMappers.toBranch(srcBranchSnap)
+            val dstBranch = FirestoreMappers.toBranch(dstBranchSnap)
+
+            val trfId = fastTimeUniqueDocId("TRF", "", dateKey, clientId)
+
+            val transferItems = mutableListOf<StockTransferItem>()
+            val ops = mutableListOf<(WriteBatch) -> Unit>()
+
+            mergedInputs.forEach { entry ->
+                val pSnap = prodSnaps[entry.productId]
+                if (pSnap == null || !pSnap.exists() || pSnap.isSoftDeleted()) {
+                    throw ApiException("Produk ${entry.productId} tidak ditemukan.", code = "VALIDATION")
                 }
+                val prod = FirestoreMappers.toProduct(pSnap)
+                val srcBsSnap = srcBsSnapsByDoc[srcBsDocIds[entry.productId]]
+                val srcBs = if (srcBsSnap != null && srcBsSnap.exists() && !srcBsSnap.isSoftDeleted()) {
+                    FirestoreMappers.toBranchStock(srcBsSnap)
+                } else null
+                val dstBsSnap = dstBsSnapsByDoc[dstBsDocIds[entry.productId]]
+                val dstBs = if (dstBsSnap != null && dstBsSnap.exists() && !dstBsSnap.isSoftDeleted()) {
+                    FirestoreMappers.toBranchStock(dstBsSnap)
+                } else null
 
-                // ALL READS FIRST
-                val srcBranchSnap = tx.get(srcBranchRef)
-                val dstBranchSnap = tx.get(dstBranchRef)
-                val trfCounterSnap = tx.get(trfCounterRef)
-                val prodSnaps = prodRefs.mapValues { (_, r) -> tx.get(r) }
-                val srcBsSnaps = srcBsRefs.mapValues { (_, r) -> tx.get(r) }
-                val dstBsSnaps = dstBsRefs.mapValues { (_, r) -> tx.get(r) }
-                val sourcePoSnap = sourcePoRef?.let { tx.get(it) }
-
-                if (!srcBranchSnap.exists() || srcBranchSnap.isSoftDeleted()) {
-                    throw ApiException("Cabang asal tidak ditemukan.", code = "VALIDATION")
-                }
-                if (!dstBranchSnap.exists() || dstBranchSnap.isSoftDeleted()) {
-                    throw ApiException("Cabang tujuan tidak ditemukan.", code = "VALIDATION")
-                }
-                val srcBranch = FirestoreMappers.toBranch(srcBranchSnap)
-                val dstBranch = FirestoreMappers.toBranch(dstBranchSnap)
-
-                val nextTrfSeq = readCounterSeq(trfCounterSnap) + 1L
-                val trfId = "TRF-$dateKey-${nextTrfSeq.toString().padStart(4, '0')}"
-
-                val transferItems = mutableListOf<StockTransferItem>()
-                val srcUpdates = mutableListOf<Pair<DocumentReference, Map<String, Any>>>()
-                val dstUpdates = mutableListOf<Pair<DocumentReference, Map<String, Any>>>()
-
-                mergedInputs.forEach { entry ->
-                    val pSnap = prodSnaps[entry.productId]
-                    if (pSnap == null || !pSnap.exists() || pSnap.isSoftDeleted()) {
-                        throw ApiException("Produk ${entry.productId} tidak ditemukan.", code = "VALIDATION")
-                    }
-                    val prod = FirestoreMappers.toProduct(pSnap)
-                    val srcBsSnap = srcBsSnaps[entry.productId]
-                    val srcBs = if (srcBsSnap != null && srcBsSnap.exists() && !srcBsSnap.isSoftDeleted()) {
-                        FirestoreMappers.toBranchStock(srcBsSnap)
-                    } else null
-                    val dstBsSnap = dstBsSnaps[entry.productId]
-                    val dstBs = if (dstBsSnap != null && dstBsSnap.exists() && !dstBsSnap.isSoftDeleted()) {
-                        FirestoreMappers.toBranchStock(dstBsSnap)
-                    } else null
-
-                    val srcStockBefore = srcBs?.stock ?: 0
-                    val srcReservedBefore = srcBs?.reservedQty ?: 0
-                    val srcAvailable = (srcStockBefore - srcReservedBefore).coerceAtLeast(0)
-                    if (srcAvailable < entry.qty) {
-                        throw ApiException(
-                            "Stok tersedia \"${prod.name}\" di ${srcBranch.name} tidak cukup (fisik: $srcStockBefore, dikunci draft: $srcReservedBefore, siap kirim: $srcAvailable, diminta: ${entry.qty}).",
-                            code = "VALIDATION"
-                        )
-                    }
-                    val srcReservedAfter = srcReservedBefore + entry.qty
-                    val dstInTransitAfter = (dstBs?.inTransitQty ?: 0) + entry.qty
-
-                    // Lock reservedQty on source DC/store; actual stock deducts when branch saves Receipt!
-                    srcUpdates.add(
-                        srcBsRefs[entry.productId]!! to mapOf(
-                            "id" to branchStockDocId(srcId, entry.productId),
-                            "branchId" to srcId,
-                            "branchName" to srcBranch.name,
-                            "productId" to prod.id,
-                            "stock" to srcStockBefore,
-                            "reservedQty" to srcReservedAfter,
-                            "minStock" to (srcBs?.minStock ?: prod.minStock),
-                            "isActiveAtBranch" to FirestoreMappers.boolToFlag(srcBs?.isActiveAtBranch ?: true),
-                            "updatedAt" to now,
-                            "isDeleted" to "FALSE"
-                        )
+                val srcStockBefore = srcBs?.stock ?: 0
+                val srcReservedBefore = srcBs?.reservedQty ?: 0
+                val srcAvailable = (srcStockBefore - srcReservedBefore).coerceAtLeast(0)
+                if (srcAvailable < entry.qty) {
+                    throw ApiException(
+                        "Stok tersedia \"${prod.name}\" di ${srcBranch.name} tidak cukup (fisik: $srcStockBefore, dikunci draft: $srcReservedBefore, siap kirim: $srcAvailable, diminta: ${entry.qty}).",
+                        code = "VALIDATION"
                     )
+                }
 
+                // Lock reservedQty via atomic increment without overwriting live `stock`
+                val srcRef = srcBsRefs[entry.productId]!!
+                if (srcBs != null) {
+                    val srcMap = mapOf<String, Any>(
+                        "reservedQty" to FieldValue.increment(entry.qty.toLong()),
+                        "branchName" to srcBranch.name,
+                        "updatedAt" to now,
+                        "isDeleted" to "FALSE"
+                    )
+                    ops.add { b -> b.set(srcRef, srcMap, SetOptions.merge()) }
+                } else {
+                    val srcMap = mapOf<String, Any>(
+                        "id" to branchStockDocId(srcId, entry.productId),
+                        "branchId" to srcId,
+                        "branchName" to srcBranch.name,
+                        "productId" to prod.id,
+                        "stock" to srcStockBefore,
+                        "reservedQty" to entry.qty,
+                        "minStock" to prod.minStock,
+                        "isActiveAtBranch" to FirestoreMappers.boolToFlag(true),
+                        "updatedAt" to now,
+                        "isDeleted" to "FALSE"
+                    )
+                    ops.add { b -> b.set(srcRef, srcMap, SetOptions.merge()) }
+                }
+
+                val dstRef = dstBsRefs[entry.productId]!!
+                if (dstBs != null) {
+                    val dstMap = mapOf<String, Any>(
+                        "branchName" to dstBranch.name,
+                        "inTransitQty" to FieldValue.increment(entry.qty.toLong()),
+                        "isActiveAtBranch" to FirestoreMappers.boolToFlag(true),
+                        "updatedAt" to now,
+                        "isDeleted" to "FALSE"
+                    )
+                    ops.add { b -> b.set(dstRef, dstMap, SetOptions.merge()) }
+                } else {
                     val dstMap = linkedMapOf<String, Any>(
                         "id" to branchStockDocId(dstId, entry.productId),
                         "branchId" to dstId,
                         "branchName" to dstBranch.name,
                         "productId" to prod.id,
-                        "stock" to (dstBs?.stock ?: 0),
-                        "minStock" to (dstBs?.minStock ?: prod.minStock),
-                        "inTransitQty" to dstInTransitAfter,
+                        "stock" to 0,
+                        "minStock" to prod.minStock,
+                        "inTransitQty" to entry.qty,
                         "isActiveAtBranch" to FirestoreMappers.boolToFlag(true),
                         "updatedAt" to now,
-                        "isDeleted" to "FALSE"
+                        "isDeleted" to "FALSE",
+                        "displayMinCapacity" to (srcBs?.displayMinCapacity ?: prod.displayMinCapacity),
+                        "maxStockCapacity" to (srcBs?.maxStockCapacity ?: prod.maxStockCapacity),
+                        "pkmQty" to (srcBs?.pkmQty ?: prod.pkmQty),
+                        "leadTimeDays" to (srcBs?.leadTimeDays ?: prod.leadTimeDays),
+                        "safetyStockDays" to (srcBs?.safetyStockDays ?: prod.safetyStockDays),
+                        "shelfLifeDays" to (srcBs?.shelfLifeDays ?: prod.shelfLifeDays),
+                        "pkmWindowDays" to (srcBs?.pkmWindowDays ?: prod.pkmWindowDays),
+                        "minItemOrderQty" to (srcBs?.minItemOrderQty ?: prod.minItemOrderQty),
+                        "skipBelowMinor" to FirestoreMappers.boolToFlag(srcBs?.skipBelowMinor ?: prod.skipBelowMinor)
                     )
-                    if (dstBs == null) {
-                        dstMap["displayMinCapacity"] = srcBs?.displayMinCapacity ?: prod.displayMinCapacity
-                        dstMap["maxStockCapacity"] = srcBs?.maxStockCapacity ?: prod.maxStockCapacity
-                        dstMap["pkmQty"] = srcBs?.pkmQty ?: prod.pkmQty
-                        dstMap["leadTimeDays"] = srcBs?.leadTimeDays ?: prod.leadTimeDays
-                        dstMap["safetyStockDays"] = srcBs?.safetyStockDays ?: prod.safetyStockDays
-                        dstMap["shelfLifeDays"] = srcBs?.shelfLifeDays ?: prod.shelfLifeDays
-                        dstMap["pkmWindowDays"] = srcBs?.pkmWindowDays ?: prod.pkmWindowDays
-                        dstMap["minItemOrderQty"] = srcBs?.minItemOrderQty ?: prod.minItemOrderQty
-                        dstMap["skipBelowMinor"] = FirestoreMappers.boolToFlag(srcBs?.skipBelowMinor ?: prod.skipBelowMinor)
-                    }
-                    dstUpdates.add(dstBsRefs[entry.productId]!! to dstMap)
-
-                    transferItems.add(
-                        StockTransferItem(
-                            productId = prod.id,
-                            sku = prod.sku,
-                            productName = prod.name,
-                            unit = prod.unit,
-                            qty = entry.qty,
-                            costPrice = prod.costPrice,
-                            subtotal = prod.costPrice * entry.qty
-                        )
-                    )
+                    ops.add { b -> b.set(dstRef, dstMap, SetOptions.merge()) }
                 }
 
-                val totalQty = transferItems.sumOf { it.qty }
-                val totalValue = transferItems.sumOf { it.subtotal }
-
-                // ALL WRITES AFTER READS
-                tx.set(trfCounterRef, mapOf("count" to nextTrfSeq, "seq" to nextTrfSeq, "updatedAt" to now), SetOptions.merge())
-                srcUpdates.forEach { (r, d) -> tx.set(r, d, SetOptions.merge()) }
-                dstUpdates.forEach { (r, d) -> tx.set(r, d, SetOptions.merge()) }
-
-                if (sourcePoRef != null && sourcePoSnap != null && sourcePoSnap.exists() && !sourcePoSnap.isSoftDeleted()) {
-                    tx.update(
-                        sourcePoRef,
-                        mapOf(
-                            "status" to "APPROVED_IN_TRANSIT",
-                            "approvedBy" to actor,
-                            "approvedAt" to now,
-                            "transferId" to trfId,
-                            "transferNumber" to trfId,
-                            "updatedAt" to now
-                        )
+                transferItems.add(
+                    StockTransferItem(
+                        productId = prod.id,
+                        sku = prod.sku,
+                        productName = prod.name,
+                        unit = prod.unit,
+                        qty = entry.qty,
+                        costPrice = prod.costPrice,
+                        subtotal = prod.costPrice * entry.qty
                     )
-                }
+                )
+            }
 
-                val trfData = mapOf(
-                    "id" to trfId,
+            val totalQty = transferItems.sumOf { it.qty }
+            val totalValue = transferItems.sumOf { it.subtotal }
+
+            if (sourcePoRef != null && sourcePoSnap != null && sourcePoSnap.exists() && !sourcePoSnap.isSoftDeleted()) {
+                val poUpdate = mapOf<String, Any>(
+                    "status" to "APPROVED_IN_TRANSIT",
+                    "approvedBy" to actor,
+                    "approvedAt" to now,
+                    "transferId" to trfId,
                     "transferNumber" to trfId,
-                    "transferDate" to apiDate,
-                    "sourceBranchId" to srcId,
-                    "sourceBranchName" to srcBranch.name,
-                    "targetBranchId" to dstId,
-                    "targetBranchName" to dstBranch.name,
-                    "status" to "IN_TRANSIT",
-                    "transferMode" to "DRAFT_RESERVE",
-                    "transferType" to cleanType,
-                    "sourcePoId" to cleanSourcePoId,
-                    "sourcePoNumber" to cleanSourcePoNum,
-                    "receiptTimestampMillis" to 0L,
-                    "itemsJson" to FirestoreMappers.encodeStockTransferItemsToJson(transferItems),
-                    "totalQty" to totalQty,
-                    "totalValue" to totalValue,
-                    "notes" to cleanNotes,
-                    "dispatchedBy" to actor,
-                    "dispatchedAt" to now,
-                    "receivedBy" to "",
-                    "receivedAt" to "",
-                    "cancelledBy" to "",
-                    "cancelledAt" to "",
-                    "cancelReason" to "",
-                    "updatedAt" to now,
-                    "isDeleted" to "FALSE"
+                    "updatedAt" to now
                 )
-                tx.set(db.collection("stock_transfers").document(trfId), trfData)
+                ops.add { b -> b.update(sourcePoRef, poUpdate) }
+            }
 
-                StockTransfer(
-                    id = trfId,
-                    transferNumber = trfId,
-                    transferDate = apiDate,
-                    sourceBranchId = srcId,
-                    sourceBranchName = srcBranch.name,
-                    targetBranchId = dstId,
-                    targetBranchName = dstBranch.name,
-                    status = "IN_TRANSIT",
-                    items = transferItems,
-                    totalQty = totalQty,
-                    totalValue = totalValue,
-                    notes = cleanNotes,
-                    dispatchedBy = actor,
-                    dispatchedAt = now,
-                    transferMode = "DRAFT_RESERVE",
-                    transferType = cleanType,
-                    sourcePoId = cleanSourcePoId,
-                    sourcePoNumber = cleanSourcePoNum,
-                    receiptTimestampMillis = 0L,
-                    updatedAt = now
-                )
-            }.await()
+            val trfData = mapOf(
+                "id" to trfId,
+                "transferNumber" to trfId,
+                "transferDate" to apiDate,
+                "sourceBranchId" to srcId,
+                "sourceBranchName" to srcBranch.name,
+                "targetBranchId" to dstId,
+                "targetBranchName" to dstBranch.name,
+                "status" to "IN_TRANSIT",
+                "transferMode" to "DRAFT_RESERVE",
+                "transferType" to cleanType,
+                "sourcePoId" to cleanSourcePoId,
+                "sourcePoNumber" to cleanSourcePoNum,
+                "receiptTimestampMillis" to 0L,
+                "itemsJson" to FirestoreMappers.encodeStockTransferItemsToJson(transferItems),
+                "totalQty" to totalQty,
+                "totalValue" to totalValue,
+                "notes" to cleanNotes,
+                "dispatchedBy" to actor,
+                "dispatchedAt" to now,
+                "receivedBy" to "",
+                "receivedAt" to "",
+                "cancelledBy" to "",
+                "cancelledAt" to "",
+                "cancelReason" to "",
+                "updatedAt" to now,
+                "isDeleted" to "FALSE"
+            )
+            val trfDocRef = db.collection("stock_transfers").document(trfId)
+            ops.add { b -> b.set(trfDocRef, trfData) }
+
+            commitBatchOperations(ops)
+
+            val created = StockTransfer(
+                id = trfId,
+                transferNumber = trfId,
+                transferDate = apiDate,
+                sourceBranchId = srcId,
+                sourceBranchName = srcBranch.name,
+                targetBranchId = dstId,
+                targetBranchName = dstBranch.name,
+                status = "IN_TRANSIT",
+                items = transferItems,
+                totalQty = totalQty,
+                totalValue = totalValue,
+                notes = cleanNotes,
+                dispatchedBy = actor,
+                dispatchedAt = now,
+                transferMode = "DRAFT_RESERVE",
+                transferType = cleanType,
+                sourcePoId = cleanSourcePoId,
+                sourcePoNumber = cleanSourcePoNum,
+                receiptTimestampMillis = 0L,
+                updatedAt = now
+            )
             val nextCached = (listOf(created) + localStore.getCachedStockTransfers("ALL")).distinctBy { it.id }
             localStore.saveCachedStockTransfers(nextCached, "ALL")
             created
@@ -7801,133 +8163,174 @@ class PosRepository(
 
         val now = FormatUtils.nowJakartaTimestamp()
         val receiptTs = System.currentTimeMillis()
-        val dateKey = FormatUtils.todayDateKey()
         val actor = currentUsername()
         val clientId = FormatUtils.generateClientId()
         val currentBid = activeBranchId()
-        val isDcMgr = isCurrentDcManager()
+        val isOwner = isCurrentOwner()
+        val preTrfSnap = db.collection("stock_transfers").document(cleanId).getSmart(true)
+        if (!preTrfSnap.exists() || preTrfSnap.isSoftDeleted()) {
+            throw ApiException("Dokumen transfer stok tidak ditemukan.", code = "VALIDATION")
+        }
+        val preTrf = FirestoreMappers.toStockTransfer(preTrfSnap)
+        if (!isOwner && preTrf.targetBranchId != currentBid) {
+            throw ApiException(
+                "Hanya cabang tujuan (${preTrf.targetBranchName}) atau Owner yang dapat menyimpan Receipt draft ini.",
+                code = "FORBIDDEN"
+            )
+        }
+        val dstActiveDay = requireActiveOpenStoreDay(preTrf.targetBranchId.ifBlank { currentBid }, true)
+        val dstBusinessDate = dstActiveDay.businessDate
+        val dstDateKey = businessDateKey(dstBusinessDate)
+        val srcBusinessDate = resolveBranchBusinessDateOrFallback(preTrf.sourceBranchId, dstBusinessDate, true)
+        val srcDateKey = businessDateKey(srcBusinessDate)
+        val dateKey = dstDateKey
 
         return try {
-            db.runTransaction { tx ->
-                val trfRef = db.collection("stock_transfers").document(cleanId)
-                val trfSnap = tx.get(trfRef)
-                if (!trfSnap.exists() || trfSnap.isSoftDeleted()) {
-                    throw ApiException("Dokumen transfer stok tidak ditemukan.", code = "VALIDATION")
+            val trfRef = db.collection("stock_transfers").document(cleanId)
+            val trfSnap = trfRef.getFreshServerFirst()
+            if (!trfSnap.exists() || trfSnap.isSoftDeleted()) {
+                throw ApiException("Dokumen transfer stok tidak ditemukan.", code = "VALIDATION")
+            }
+            val trf = FirestoreMappers.toStockTransfer(trfSnap)
+            if (!trf.status.equals("IN_TRANSIT", ignoreCase = true)) {
+                throw ApiException("Transfer ${trf.transferNumber} sudah berstatus ${trf.status}.", code = "VALIDATION")
+            }
+            if (!isOwner && trf.targetBranchId != currentBid) {
+                throw ApiException(
+                    "Hanya cabang tujuan (${trf.targetBranchName}) atau Owner yang dapat menyimpan Receipt draft ini.",
+                    code = "FORBIDDEN"
+                )
+            }
+
+            val srcId = trf.sourceBranchId
+            val dstId = trf.targetBranchId
+            val isReserveMode = trf.transferMode.equals("DRAFT_RESERVE", ignoreCase = true)
+            val prodIds = trf.items.map { it.productId }.distinct()
+            val srcBsDocIds = prodIds.associateWith { branchStockDocId(srcId, it) }
+            val dstBsDocIds = prodIds.associateWith { branchStockDocId(dstId, it) }
+            val srcBsRefs = srcBsDocIds.mapValues { (_, docId) -> db.collection("branch_stocks").document(docId) }
+            val dstBsRefs = dstBsDocIds.mapValues { (_, docId) -> db.collection("branch_stocks").document(docId) }
+            val sourcePoRef = trf.sourcePoId.takeIf { it.isNotBlank() }?.let {
+                db.collection("purchase_orders").document(it)
+            }
+
+            // PARALLEL PRE-READS
+            val pre = coroutineScope {
+                val prodDef = async { fetchDocumentsByIdsParallel("products", prodIds, isOnline = true) }
+                val srcBsDef = async {
+                    if (isReserveMode) fetchDocumentsByIdsParallel("branch_stocks", srcBsDocIds.values, isOnline = true) else emptyMap()
                 }
-                val trf = FirestoreMappers.toStockTransfer(trfSnap)
-                if (!trf.status.equals("IN_TRANSIT", ignoreCase = true)) {
-                    throw ApiException("Transfer ${trf.transferNumber} sudah berstatus ${trf.status}.", code = "VALIDATION")
-                }
-                if (!isDcMgr && trf.targetBranchId != currentBid) {
-                    throw ApiException("Hanya cabang tujuan (${trf.targetBranchName}) atau DC/Owner yang dapat menyimpan Receipt draft ini.", code = "FORBIDDEN")
-                }
+                val dstBsDef = async { fetchDocumentsByIdsParallel("branch_stocks", dstBsDocIds.values, isOnline = true) }
+                val poDef = async { sourcePoRef?.getSmart(true) }
+                arrayOf(prodDef.await(), srcBsDef.await(), dstBsDef.await(), poDef.await())
+            }
+            @Suppress("UNCHECKED_CAST")
+            val prodSnaps = pre[0] as Map<String, DocumentSnapshot>
+            @Suppress("UNCHECKED_CAST")
+            val srcBsSnapsByDoc = pre[1] as Map<String, DocumentSnapshot>
+            @Suppress("UNCHECKED_CAST")
+            val dstBsSnapsByDoc = pre[2] as Map<String, DocumentSnapshot>
+            val sourcePoSnap = pre[3] as DocumentSnapshot?
 
-                val srcId = trf.sourceBranchId
-                val dstId = trf.targetBranchId
-                val isReserveMode = trf.transferMode.equals("DRAFT_RESERVE", ignoreCase = true)
-                val srcStkCounterRef = db.collection("_counters").document(scopedCounterDocId("STK", srcId, dateKey))
-                val dstStkCounterRef = db.collection("_counters").document(scopedCounterDocId("STK", dstId, dateKey))
-                val prodIds = trf.items.map { it.productId }.distinct()
-                val prodRefs = prodIds.associateWith { db.collection("products").document(it) }
-                val srcBsRefs = prodIds.associateWith { db.collection("branch_stocks").document(branchStockDocId(srcId, it)) }
-                val dstBsRefs = prodIds.associateWith { db.collection("branch_stocks").document(branchStockDocId(dstId, it)) }
-                val sourcePoRef = trf.sourcePoId.takeIf { it.isNotBlank() }?.let {
-                    db.collection("purchase_orders").document(it)
-                }
+            val ops = mutableListOf<(WriteBatch) -> Unit>()
+            var srcIdx = 0
+            var dstIdx = 0
 
-                // ALL READS BEFORE WRITES
-                val srcStkCounterSnap = if (isReserveMode) tx.get(srcStkCounterRef) else null
-                val dstStkCounterSnap = tx.get(dstStkCounterRef)
-                val prodSnaps = prodRefs.mapValues { (_, r) -> tx.get(r) }
-                val srcBsSnaps = if (isReserveMode) srcBsRefs.mapValues { (_, r) -> tx.get(r) } else emptyMap()
-                val dstBsSnaps = dstBsRefs.mapValues { (_, r) -> tx.get(r) }
-                val sourcePoSnap = sourcePoRef?.let { tx.get(it) }
+            trf.items.forEach { item ->
+                val pSnap = prodSnaps[item.productId]
+                val prod = if (pSnap != null && pSnap.exists()) FirestoreMappers.toProduct(pSnap) else null
+                val srcSnap = srcBsSnapsByDoc[srcBsDocIds[item.productId]]
+                val srcBs = if (srcSnap != null && srcSnap.exists() && !srcSnap.isSoftDeleted()) {
+                    FirestoreMappers.toBranchStock(srcSnap)
+                } else null
+                val dstSnap = dstBsSnapsByDoc[dstBsDocIds[item.productId]]
+                val dstBs = if (dstSnap != null && dstSnap.exists() && !dstSnap.isSoftDeleted()) {
+                    FirestoreMappers.toBranchStock(dstSnap)
+                } else null
 
-                val baseSrcStkSeq = readCounterSeq(srcStkCounterSnap)
-                val baseDstStkSeq = readCounterSeq(dstStkCounterSnap)
-
-                val bsWrites = mutableListOf<Pair<DocumentReference, Map<String, Any>>>()
-                val logWrites = mutableListOf<Pair<DocumentReference, Map<String, Any>>>()
-                var srcIdx = 0
-                var dstIdx = 0
-
-                trf.items.forEach { item ->
-                    val pSnap = prodSnaps[item.productId]
-                    val prod = if (pSnap != null && pSnap.exists()) FirestoreMappers.toProduct(pSnap) else null
-                    val srcSnap = srcBsSnaps[item.productId]
-                    val srcBs = if (srcSnap != null && srcSnap.exists() && !srcSnap.isSoftDeleted()) {
-                        FirestoreMappers.toBranchStock(srcSnap)
-                    } else null
-                    val dstSnap = dstBsSnaps[item.productId]
-                    val dstBs = if (dstSnap != null && dstSnap.exists() && !dstSnap.isSoftDeleted()) {
-                        FirestoreMappers.toBranchStock(dstSnap)
-                    } else null
-
-                    if (isReserveMode) {
-                        val srcBefore = srcBs?.stock ?: 0
-                        if (srcBefore < item.qty) {
-                            throw ApiException(
-                                "Stok pengirim (${trf.sourceBranchName}) untuk \"${item.productName}\" tersisa $srcBefore, kurang dari draft (${item.qty}).",
-                                code = "VALIDATION"
-                            )
-                        }
-                        val srcAfter = srcBefore - item.qty
-                        val srcReservedAfter = ((srcBs?.reservedQty ?: 0) - item.qty).coerceAtLeast(0)
-                        bsWrites.add(
-                            srcBsRefs[item.productId]!! to mapOf(
-                                "id" to branchStockDocId(srcId, item.productId),
-                                "branchId" to srcId,
-                                "branchName" to trf.sourceBranchName,
-                                "productId" to item.productId,
-                                "stock" to srcAfter,
-                                "reservedQty" to srcReservedAfter,
-                                "updatedAt" to now,
-                                "isDeleted" to "FALSE"
-                            )
-                        )
-                        srcIdx++
-                        val srcStkId = scopedDocId("STK", srcId, dateKey, baseSrcStkSeq + srcIdx)
-                        logWrites.add(
-                            db.collection("stock_logs").document(srcStkId) to mapOf(
-                                "id" to srcStkId,
-                                "clientId" to "$clientId-TO-$srcIdx",
-                                "branchId" to srcId,
-                                "branchName" to trf.sourceBranchName,
-                                "productId" to item.productId,
-                                "productName" to (prod?.name ?: item.productName),
-                                "sku" to (prod?.sku ?: item.sku),
-                                "type" to "TRANSFER_OUT",
-                                "qtyChange" to -item.qty,
-                                "stockBefore" to srcBefore,
-                                "stockAfter" to srcAfter,
-                                "referenceId" to trf.id,
-                                "notes" to "Kirim draft ${trf.transferNumber} diterima ${trf.targetBranchName}",
-                                "createdBy" to actor,
-                                "createdAt" to now,
-                                "updatedAt" to now,
-                                "isDeleted" to "FALSE",
-                                "_dk" to dateKey
-                            )
+                if (isReserveMode) {
+                    val srcBefore = srcBs?.stock ?: 0
+                    if (srcBefore < item.qty) {
+                        throw ApiException(
+                            "Stok pengirim (${trf.sourceBranchName}) untuk \"${item.productName}\" tersisa $srcBefore, kurang dari draft (${item.qty}).",
+                            code = "VALIDATION"
                         )
                     }
+                    val srcAfter = srcBefore - item.qty
+                    val resDec = minOf(item.qty, (srcBs?.reservedQty ?: 0).coerceAtLeast(0))
+                    val srcRef = srcBsRefs[item.productId]!!
+                    val srcMap = linkedMapOf<String, Any>(
+                        "branchName" to trf.sourceBranchName,
+                        "stock" to FieldValue.increment(-item.qty.toLong()),
+                        "updatedAt" to now,
+                        "isDeleted" to "FALSE"
+                    )
+                    if (resDec > 0) {
+                        srcMap["reservedQty"] = FieldValue.increment(-resDec.toLong())
+                    } else {
+                        srcMap["reservedQty"] = 0
+                    }
+                    ops.add { b -> b.set(srcRef, srcMap, SetOptions.merge()) }
 
-                    val dstBefore = dstBs?.stock ?: 0
-                    val dstAfter = dstBefore + item.qty
-                    val inTransitAfter = ((dstBs?.inTransitQty ?: 0) - item.qty).coerceAtLeast(0)
+                    srcIdx++
+                    val srcStkId = fastTimeUniqueDocId("STK", srcId, srcDateKey, clientId, "TO${srcIdx.toString().padStart(2, '0')}")
+                    val srcLogRef = db.collection("stock_logs").document(srcStkId)
+                    val srcLogData = mapOf<String, Any>(
+                        "id" to srcStkId,
+                        "clientId" to "$clientId-TO-$srcIdx",
+                        "branchId" to srcId,
+                        "branchName" to trf.sourceBranchName,
+                        "businessDate" to srcBusinessDate,
+                        "productId" to item.productId,
+                        "productName" to (prod?.name ?: item.productName),
+                        "sku" to (prod?.sku ?: item.sku),
+                        "type" to "TRANSFER_OUT",
+                        "qtyChange" to -item.qty,
+                        "stockBefore" to srcBefore,
+                        "stockAfter" to srcAfter,
+                        "referenceId" to trf.id,
+                        "notes" to "Kirim draft ${trf.transferNumber} diterima ${trf.targetBranchName}",
+                        "createdBy" to actor,
+                        "createdAt" to now,
+                        "updatedAt" to now,
+                        "isDeleted" to "FALSE",
+                        "_dk" to srcDateKey
+                    )
+                    ops.add { b -> b.set(srcLogRef, srcLogData) }
+                }
 
+                val dstBefore = dstBs?.stock ?: 0
+                val dstAfter = dstBefore + item.qty
+                val dstRef = dstBsRefs[item.productId]!!
+                if (dstBs != null) {
+                    val transitDec = minOf(item.qty, dstBs.inTransitQty.coerceAtLeast(0))
+                    val dstMap = linkedMapOf<String, Any>(
+                        "branchName" to trf.targetBranchName,
+                        "stock" to FieldValue.increment(item.qty.toLong()),
+                        "isActiveAtBranch" to FirestoreMappers.boolToFlag(true),
+                        "updatedAt" to now,
+                        "isDeleted" to "FALSE"
+                    )
+                    if (transitDec > 0) {
+                        dstMap["inTransitQty"] = FieldValue.increment(-transitDec.toLong())
+                    } else {
+                        dstMap["inTransitQty"] = 0
+                    }
+                    ops.add { b -> b.set(dstRef, dstMap, SetOptions.merge()) }
+                } else {
                     val dstMap = linkedMapOf<String, Any>(
                         "id" to branchStockDocId(dstId, item.productId),
                         "branchId" to dstId,
                         "branchName" to trf.targetBranchName,
                         "productId" to item.productId,
-                        "stock" to dstAfter,
-                        "minStock" to (dstBs?.minStock ?: prod?.minStock ?: 5),
-                        "inTransitQty" to inTransitAfter,
+                        "stock" to item.qty,
+                        "minStock" to (prod?.minStock ?: 5),
+                        "inTransitQty" to 0,
                         "isActiveAtBranch" to FirestoreMappers.boolToFlag(true),
                         "updatedAt" to now,
                         "isDeleted" to "FALSE"
                     )
-                    if (dstBs == null && prod != null) {
+                    if (prod != null) {
                         dstMap["displayMinCapacity"] = prod.displayMinCapacity
                         dstMap["maxStockCapacity"] = prod.maxStockCapacity
                         dstMap["pkmQty"] = prod.pkmQty
@@ -7938,42 +8341,47 @@ class PosRepository(
                         dstMap["minItemOrderQty"] = prod.minItemOrderQty
                         dstMap["skipBelowMinor"] = FirestoreMappers.boolToFlag(prod.skipBelowMinor)
                     }
-                    bsWrites.add(dstBsRefs[item.productId]!! to dstMap)
-
-                    dstIdx++
-                    val dstStkId = scopedDocId("STK", dstId, dateKey, baseDstStkSeq + dstIdx)
-                    logWrites.add(
-                        db.collection("stock_logs").document(dstStkId) to mapOf(
-                            "id" to dstStkId,
-                            "clientId" to "$clientId-TI-$dstIdx",
-                            "branchId" to dstId,
-                            "branchName" to trf.targetBranchName,
-                            "productId" to item.productId,
-                            "productName" to (prod?.name ?: item.productName),
-                            "sku" to (prod?.sku ?: item.sku),
-                            "type" to "TRANSFER_IN",
-                            "qtyChange" to item.qty,
-                            "stockBefore" to dstBefore,
-                            "stockAfter" to dstAfter,
-                            "referenceId" to trf.id,
-                            "notes" to "Receipt draft ${trf.transferNumber} dari ${trf.sourceBranchName}",
-                            "createdBy" to actor,
-                            "createdAt" to now,
-                            "updatedAt" to now,
-                            "isDeleted" to "FALSE",
-                            "_dk" to dateKey
-                        )
-                    )
+                    ops.add { b -> b.set(dstRef, dstMap, SetOptions.merge()) }
                 }
 
-                // ALL WRITES
-                if (isReserveMode && srcIdx > 0) {
-                    tx.set(srcStkCounterRef, mapOf("count" to (baseSrcStkSeq + srcIdx), "seq" to (baseSrcStkSeq + srcIdx), "updatedAt" to now), SetOptions.merge())
+                dstIdx++
+                val dstStkId = fastTimeUniqueDocId("STK", dstId, dstDateKey, clientId, "TI${dstIdx.toString().padStart(2, '0')}")
+                val dstLogRef = db.collection("stock_logs").document(dstStkId)
+                val dstLogData = mapOf<String, Any>(
+                    "id" to dstStkId,
+                    "clientId" to "$clientId-TI-$dstIdx",
+                    "branchId" to dstId,
+                    "branchName" to trf.targetBranchName,
+                    "businessDate" to dstBusinessDate,
+                    "productId" to item.productId,
+                    "productName" to (prod?.name ?: item.productName),
+                    "sku" to (prod?.sku ?: item.sku),
+                    "type" to "TRANSFER_IN",
+                    "qtyChange" to item.qty,
+                    "stockBefore" to dstBefore,
+                    "stockAfter" to dstAfter,
+                    "referenceId" to trf.id,
+                    "notes" to "Receipt draft ${trf.transferNumber} dari ${trf.sourceBranchName}",
+                    "createdBy" to actor,
+                    "createdAt" to now,
+                    "updatedAt" to now,
+                    "isDeleted" to "FALSE",
+                    "_dk" to dstDateKey
+                )
+                ops.add { b -> b.set(dstLogRef, dstLogData) }
+            }
+
+            // Re-verify status on server right before commit to guard against double-receipt
+            val recheckSnap = trfRef.getFreshServerFirst()
+            if (recheckSnap.exists() && !recheckSnap.isSoftDeleted()) {
+                val recheckStatus = FirestoreMappers.toStockTransfer(recheckSnap).status
+                if (!recheckStatus.equals("IN_TRANSIT", ignoreCase = true)) {
+                    throw ApiException("Transfer ${trf.transferNumber} sudah berstatus $recheckStatus.", code = "VALIDATION")
                 }
-                tx.set(dstStkCounterRef, mapOf("count" to (baseDstStkSeq + dstIdx), "seq" to (baseDstStkSeq + dstIdx), "updatedAt" to now), SetOptions.merge())
-                bsWrites.forEach { (r, d) -> tx.set(r, d, SetOptions.merge()) }
-                logWrites.forEach { (r, d) -> tx.set(r, d) }
-                tx.update(
+            }
+
+            ops.add { b ->
+                b.update(
                     trfRef,
                     mapOf(
                         "status" to "RECEIVED",
@@ -7983,8 +8391,10 @@ class PosRepository(
                         "updatedAt" to now
                     )
                 )
-                if (sourcePoRef != null && sourcePoSnap != null && sourcePoSnap.exists() && !sourcePoSnap.isSoftDeleted()) {
-                    tx.update(
+            }
+            if (sourcePoRef != null && sourcePoSnap != null && sourcePoSnap.exists() && !sourcePoSnap.isSoftDeleted()) {
+                ops.add { b ->
+                    b.update(
                         sourcePoRef,
                         mapOf(
                             "status" to "RECEIVED",
@@ -7994,15 +8404,17 @@ class PosRepository(
                         )
                     )
                 }
+            }
 
-                trf.copy(
-                    status = "RECEIVED",
-                    receivedBy = actor,
-                    receivedAt = now,
-                    receiptTimestampMillis = receiptTs,
-                    updatedAt = now
-                )
-            }.await()
+            commitBatchOperations(ops)
+
+            trf.copy(
+                status = "RECEIVED",
+                receivedBy = actor,
+                receivedAt = now,
+                receiptTimestampMillis = receiptTs,
+                updatedAt = now
+            )
         } catch (t: Throwable) {
             throw mapFirestoreException(t)
         }
@@ -8016,11 +8428,18 @@ class PosRepository(
         val cleanId = transferId.trim()
         val cleanReason = reason.trim().ifBlank { "Dibatalkan" }
         val now = FormatUtils.nowJakartaTimestamp()
-        val dateKey = FormatUtils.todayDateKey()
         val actor = currentUsername()
         val clientId = FormatUtils.generateClientId()
         val currentBid = activeBranchId()
         val isDcMgr = isCurrentDcManager()
+        val preCancelSnap = db.collection("stock_transfers").document(cleanId).getSmart(true)
+        if (!preCancelSnap.exists() || preCancelSnap.isSoftDeleted()) {
+            throw ApiException("Dokumen transfer stok tidak ditemukan.", code = "VALIDATION")
+        }
+        val preCancelTrf = FirestoreMappers.toStockTransfer(preCancelSnap)
+        val cancelActiveDay = requireActiveOpenStoreDay(preCancelTrf.sourceBranchId.ifBlank { currentBid }, true)
+        val cancelBusinessDate = cancelActiveDay.businessDate
+        val dateKey = businessDateKey(cancelBusinessDate)
 
         return try {
             db.runTransaction { tx ->
@@ -8090,6 +8509,7 @@ class PosRepository(
                                 "clientId" to "$clientId-TC-$idx",
                                 "branchId" to srcId,
                                 "branchName" to trf.sourceBranchName,
+                                "businessDate" to cancelBusinessDate,
                                 "productId" to item.productId,
                                 "productName" to item.productName,
                                 "sku" to item.sku,
@@ -8365,6 +8785,7 @@ class PosRepository(
         if (cleanBid.isBlank() || productId.isBlank()) {
             throw ApiException("Cabang dan produk wajib valid untuk mengatur PKM.", code = "VALIDATION")
         }
+        requireActiveOpenStoreDay(cleanBid, isOnline)
         val cleanPkm = pkmQty.coerceAtLeast(0)
         val cleanDisplayMin = displayMinCapacity.coerceAtLeast(0)
         val cleanMaxCap = maxStockCapacity.coerceAtLeast(0)
@@ -8465,6 +8886,7 @@ class PosRepository(
     ): List<PkmCalculationItem> {
         requireDcManager()
         val resolvedBranchId = branchId.ifBlank { activeBranchId() }
+        requireActiveOpenStoreDay(resolvedBranchId, isOnline)
         val items = calculateBranchPkmSuggestions(resolvedBranchId, windowDaysOverride, isOnline)
         if (items.isEmpty()) return emptyList()
         val branchName = branchesCacheNameOrFallback(resolvedBranchId)
@@ -8521,6 +8943,14 @@ class PosRepository(
     ): AutoPoPreviewSummary {
         val resolvedBranchId = branchId.ifBlank { activeBranchId() }
         val branchName = branchesCacheNameOrFallback(resolvedBranchId)
+        val targetBranchObj = localStore.getCachedBranches().firstOrNull { it.id == resolvedBranchId }
+            ?: resolveHeadOfficeBranch(isOnline)?.takeIf { it.id == resolvedBranchId }
+        if (targetBranchObj?.isHeadOffice == true) {
+            return AutoPoPreviewSummary(
+                branchId = resolvedBranchId,
+                branchName = branchName.ifBlank { targetBranchObj.name }
+            )
+        }
         val masterDocs = runCatching { db.collection("products").getSmart(isOnline).documents }.getOrNull()
         val masters = (masterDocs?.filterNot { it.isSoftDeleted() }?.map(FirestoreMappers::toProduct)
             ?: localStore.getCachedProducts(resolvedBranchId)).filter { it.isActive }
@@ -8619,8 +9049,8 @@ class PosRepository(
     ): List<PurchaseOrder> {
         if (preview.eligibleItems.isEmpty()) return emptyList()
         val now = FormatUtils.nowJakartaTimestamp()
-        val apiDate = FormatUtils.todayApiDate()
-        val dateKey = FormatUtils.todayDateKey()
+        val apiDate = storeDay.businessDate.ifBlank { FormatUtils.todayApiDate() }
+        val dateKey = businessDateKey(apiDate)
         val actor = currentUsername()
         val branchId = preview.branchId.ifBlank { storeDay.branchId }
         val branchName = preview.branchName.ifBlank { storeDay.branchName }
@@ -8781,6 +9211,14 @@ class PosRepository(
         if (resolvedBranchId.isBlank()) {
             throw ApiException("Cabang tujuan PO wajib dipilih.", code = "VALIDATION")
         }
+        val dcBranch = resolveHeadOfficeBranch(isOnline)
+        val targetBranchMeta = localStore.getCachedBranches().firstOrNull { it.id == resolvedBranchId }
+        if (targetBranchMeta?.isHeadOffice == true || (dcBranch != null && dcBranch.id == resolvedBranchId)) {
+            throw ApiException(
+                "Gudang DC / Head Office tidak dapat membuat PO Cabang untuk dirinya sendiri. Gunakan menu PO Induk / PO Buffer DC ke Supplier.",
+                code = "VALIDATION"
+            )
+        }
         val validInputs = items.filter { it.orderedQty > 0 }
         if (validInputs.isEmpty()) {
             throw ApiException("Isi minimal 1 barang dengan jumlah PO > 0.", code = "VALIDATION")
@@ -8794,11 +9232,11 @@ class PosRepository(
         }
 
         val now = FormatUtils.nowJakartaTimestamp()
-        val apiDate = FormatUtils.todayApiDate()
-        val dateKey = FormatUtils.todayDateKey()
         val actor = currentUsername()
         val branchName = branchesCacheNameOrFallback(resolvedBranchId).ifBlank { activeBranchName() }
-        val activeDay = resolveActiveOpenStoreDay(resolvedBranchId, isOnline)
+        val activeDay = requireActiveOpenStoreDay(resolvedBranchId, isOnline)
+        val apiDate = activeDay.businessDate
+        val dateKey = businessDateKey(apiDate)
         val cleanNotes = notes.trim()
 
         val sup = supplierId.takeIf { it.isNotBlank() }?.let { sid ->
@@ -9052,6 +9490,8 @@ class PosRepository(
         if (!isOnline) {
             throw ApiException("Penolakan PO membutuhkan koneksi internet.", code = "OFFLINE", isNetworkError = true)
         }
+        val dcId = resolveHeadOfficeBranch(true)?.id?.takeIf { it.isNotBlank() } ?: activeBranchId()
+        requireActiveOpenStoreDay(dcId, true)
         val cleanId = poId.trim()
         val cleanReason = reason.trim().ifBlank { "Ditolak oleh DC / Owner" }
         val now = FormatUtils.nowJakartaTimestamp()
@@ -9083,7 +9523,17 @@ class PosRepository(
         )
     }
 
-    suspend fun receivePurchaseOrder(poId: String, isOnline: Boolean = true): PurchaseOrder {
+    suspend fun receivePurchaseOrder(
+        poId: String,
+        isOnline: Boolean = true,
+        receivedQtyByProduct: Map<String, Int>? = null,
+        bklInvoiceNumber: String = "",
+        paymentStatusInput: String = "PAID",
+        paidAmountInput: Double = 0.0,
+        dueDate: String = "",
+        receiptNotes: String = "",
+        closePoNow: Boolean = false
+    ): PurchaseOrder {
         requireAdmin()
         if (!isOnline) {
             throw ApiException("Penerimaan barang PO membutuhkan koneksi internet.", code = "OFFLINE", isNetworkError = true)
@@ -9098,169 +9548,271 @@ class PosRepository(
                 return if (postSnap.exists()) FirestoreMappers.toPurchaseOrder(postSnap) else prePo.copy(status = "RECEIVED")
             }
         }
+        val prePoBranchId = if (preSnap.exists() && !preSnap.isSoftDeleted()) {
+            FirestoreMappers.toPurchaseOrder(preSnap).branchId
+        } else ""
         val now = FormatUtils.nowJakartaTimestamp()
-        val dateKey = FormatUtils.todayDateKey()
         val actor = currentUsername()
         val clientId = FormatUtils.generateClientId()
         val currentBid = activeBranchId()
-        val isDcMgr = isCurrentDcManager()
+        val isOwner = isCurrentOwner()
+        if (prePoBranchId.isNotBlank() && !isOwner && prePoBranchId != currentBid) {
+            throw ApiException("Hanya cabang tujuan atau Owner yang dapat menerima PO ini.", code = "FORBIDDEN")
+        }
+        val activePoDay = requireActiveOpenStoreDay(prePoBranchId.ifBlank { currentBid }, true)
+        val poBusinessDate = activePoDay.businessDate
+        val dateKey = businessDateKey(poBusinessDate)
+        val isTempoMode = paymentStatusInput.equals("TEMPO", ignoreCase = true) ||
+            paymentStatusInput.equals("UNPAID", ignoreCase = true) ||
+            paymentStatusInput.equals("PARTIAL", ignoreCase = true)
+        val cleanDueDate = if (isTempoMode) dueDate.trim() else ""
+        val cleanBklInvNo = bklInvoiceNumber.trim()
+        val cleanReceiptNotes = receiptNotes.trim()
 
         return try {
-            db.runTransaction { tx ->
-                val poRef = db.collection("purchase_orders").document(cleanId)
-                val poSnap = tx.get(poRef)
-                if (!poSnap.exists() || poSnap.isSoftDeleted()) {
-                    throw ApiException("Purchase Order tidak ditemukan.", code = "VALIDATION")
+            val poRef = db.collection("purchase_orders").document(cleanId)
+            val poSnap = poRef.getFreshServerFirst()
+            if (!poSnap.exists() || poSnap.isSoftDeleted()) {
+                throw ApiException("Purchase Order tidak ditemukan.", code = "VALIDATION")
+            }
+            val po = FirestoreMappers.toPurchaseOrder(poSnap)
+            val isBklPo = po.isBklPo ||
+                po.status.equals("BKL_DRAFT_SUPPLIER", ignoreCase = true) ||
+                po.poType.contains("BKL", ignoreCase = true)
+            val isBklDraft = po.status.equals("BKL_DRAFT_SUPPLIER", ignoreCase = true) ||
+                (isBklPo && po.status.uppercase() in setOf("SUBMITTED", "PARTIAL_RECEIVED"))
+            if (!po.status.equals("APPROVED_IN_TRANSIT", ignoreCase = true) && !isBklDraft) {
+                throw ApiException("Hanya PO berstatus Dalam Perjalanan DC, Draft PO BKL, atau Terima Parsial BKL yang bisa diterima cabang.", code = "VALIDATION")
+            }
+            if (!isOwner && po.branchId != currentBid) {
+                throw ApiException("Hanya cabang tujuan (${po.branchName}) atau Owner yang dapat menerima PO ini.", code = "FORBIDDEN")
+            }
+
+            val targetBranchId = po.branchId
+            val prodIds = po.items.map { it.productId }.distinct()
+            val bsDocIds = prodIds.associateWith { branchStockDocId(targetBranchId, it) }
+            val bsRefs = bsDocIds.mapValues { (_, docId) -> db.collection("branch_stocks").document(docId) }
+
+            // PARALLEL BATCH PRE-READ
+            val bsSnapsByDoc = fetchDocumentsByIdsParallel("branch_stocks", bsDocIds.values, isOnline = true)
+
+            val ops = mutableListOf<(WriteBatch) -> Unit>()
+            val invoiceItems = mutableListOf<SupplierInvoiceItem>()
+            val updatedItems = mutableListOf<PurchaseOrderItem>()
+            var idx = 0
+
+            po.items.forEach { item ->
+                val prevReceived = item.receivedQty.coerceAtLeast(0)
+                val remaining = (item.orderedQty - prevReceived).coerceAtLeast(0)
+                val qtyNow = if (isBklDraft && receivedQtyByProduct != null) {
+                    (receivedQtyByProduct[item.productId] ?: 0).coerceAtLeast(0)
+                } else if (isBklDraft) {
+                    remaining.takeIf { it > 0 } ?: item.orderedQty
+                } else {
+                    item.orderedQty
                 }
-                val po = FirestoreMappers.toPurchaseOrder(poSnap)
-                val isBklDraft = po.status.equals("BKL_DRAFT_SUPPLIER", ignoreCase = true) ||
-                    (po.isBklPo && po.status.equals("SUBMITTED", ignoreCase = true))
-                if (!po.status.equals("APPROVED_IN_TRANSIT", ignoreCase = true) && !isBklDraft) {
-                    throw ApiException("Hanya PO berstatus Dalam Perjalanan DC atau Draft PO BKL Supplier yang bisa diterima cabang.", code = "VALIDATION")
+
+                updatedItems.add(item.copy(receivedQty = prevReceived + qtyNow))
+                if (qtyNow <= 0) return@forEach
+
+                val snap = bsSnapsByDoc[bsDocIds[item.productId]]
+                val bs = if (snap != null && snap.exists() && !snap.isSoftDeleted()) FirestoreMappers.toBranchStock(snap) else null
+                val stockBefore = bs?.stock ?: 0
+                val stockAfter = stockBefore + qtyNow
+                val bsRef = bsRefs[item.productId]!!
+
+                if (bs != null) {
+                    val bsMap = linkedMapOf<String, Any>(
+                        "branchName" to po.branchName,
+                        "stock" to FieldValue.increment(qtyNow.toLong()),
+                        "isActiveAtBranch" to FirestoreMappers.boolToFlag(bs.isActiveAtBranch),
+                        "updatedAt" to now,
+                        "isDeleted" to "FALSE"
+                    )
+                    if (!isBklDraft) {
+                        val transitDec = minOf(qtyNow, bs.inTransitQty.coerceAtLeast(0))
+                        if (transitDec > 0) {
+                            bsMap["inTransitQty"] = FieldValue.increment(-transitDec.toLong())
+                        } else {
+                            bsMap["inTransitQty"] = 0
+                        }
+                    }
+                    ops.add { b -> b.set(bsRef, bsMap, SetOptions.merge()) }
+                } else {
+                    val bsMap = mapOf<String, Any>(
+                        "id" to branchStockDocId(targetBranchId, item.productId),
+                        "branchId" to targetBranchId,
+                        "branchName" to po.branchName,
+                        "productId" to item.productId,
+                        "stock" to qtyNow,
+                        "inTransitQty" to 0,
+                        "isActiveAtBranch" to FirestoreMappers.boolToFlag(true),
+                        "updatedAt" to now,
+                        "isDeleted" to "FALSE"
+                    )
+                    ops.add { b -> b.set(bsRef, bsMap, SetOptions.merge()) }
                 }
-                if (!isDcMgr && po.branchId != currentBid) {
-                    throw ApiException("Hanya cabang tujuan (${po.branchName}) atau DC/Owner yang dapat menerima PO ini.", code = "FORBIDDEN")
-                }
 
-                val targetBranchId = po.branchId
-                val stkCounterRef = db.collection("_counters").document(scopedCounterDocId("STK", targetBranchId, dateKey))
-                val fktCounterRef = if (isBklDraft) db.collection("_counters").document("FKT_$dateKey") else null
-                val prodIds = po.items.map { it.productId }.distinct()
-                val bsRefs = prodIds.associateWith { db.collection("branch_stocks").document(branchStockDocId(targetBranchId, it)) }
+                idx++
+                val stkId = fastTimeUniqueDocId("STK", targetBranchId, dateKey, clientId, "PO${idx.toString().padStart(2, '0')}")
+                val logRef = db.collection("stock_logs").document(stkId)
+                val logData = mapOf<String, Any>(
+                    "id" to stkId,
+                    "clientId" to "$clientId-PO-$idx",
+                    "branchId" to targetBranchId,
+                    "branchName" to po.branchName,
+                    "businessDate" to poBusinessDate,
+                    "productId" to item.productId,
+                    "productName" to item.productName,
+                    "sku" to item.sku,
+                    "type" to "IN",
+                    "qtyChange" to qtyNow,
+                    "stockBefore" to stockBefore,
+                    "stockAfter" to stockAfter,
+                    "referenceId" to po.id,
+                    "notes" to if (isBklDraft) {
+                        buildString {
+                            append("Receipt PO BKL ${po.poNumber} langsung dari ${po.supplierName.ifBlank { "Supplier" }}")
+                            if (cleanBklInvNo.isNotBlank()) append(" (Faktur: $cleanBklInvNo)")
+                            if (qtyNow < item.orderedQty) append(" [Parsial: +$qtyNow/${item.orderedQty}]")
+                        }
+                    } else {
+                        "Terima PO ${po.poNumber} (${po.supplierName.ifBlank { "Pusat" }})"
+                    },
+                    "createdBy" to actor,
+                    "createdAt" to now,
+                    "updatedAt" to now,
+                    "isDeleted" to "FALSE",
+                    "_dk" to dateKey
+                )
+                ops.add { b -> b.set(logRef, logData) }
 
-                val stkCounterSnap = tx.get(stkCounterRef)
-                val fktCounterSnap = fktCounterRef?.let { tx.get(it) }
-                val bsSnaps = bsRefs.mapValues { (_, r) -> tx.get(r) }
-                val baseStkSeq = readCounterSeq(stkCounterSnap)
-                val nextFktSeq = if (fktCounterSnap != null) readCounterSeq(fktCounterSnap) + 1L else 0L
-
-                val bsWrites = mutableListOf<Pair<DocumentReference, Map<String, Any>>>()
-                val logWrites = mutableListOf<Pair<DocumentReference, Map<String, Any>>>()
-                val invoiceItems = mutableListOf<SupplierInvoiceItem>()
-                var idx = 0
-
-                po.items.forEach { item ->
-                    val snap = bsSnaps[item.productId]
-                    val bs = if (snap != null && snap.exists() && !snap.isSoftDeleted()) FirestoreMappers.toBranchStock(snap) else null
-                    val stockBefore = bs?.stock ?: 0
-                    val stockAfter = stockBefore + item.orderedQty
-                    val transitAfter = if (isBklDraft) (bs?.inTransitQty ?: 0) else ((bs?.inTransitQty ?: 0) - item.orderedQty).coerceAtLeast(0)
-
-                    bsWrites.add(
-                        bsRefs[item.productId]!! to mapOf(
-                            "id" to branchStockDocId(targetBranchId, item.productId),
-                            "branchId" to targetBranchId,
-                            "branchName" to po.branchName,
-                            "productId" to item.productId,
-                            "stock" to stockAfter,
-                            "inTransitQty" to transitAfter,
-                            "isActiveAtBranch" to FirestoreMappers.boolToFlag(bs?.isActiveAtBranch ?: true),
-                            "updatedAt" to now,
-                            "isDeleted" to "FALSE"
+                if (isBklDraft) {
+                    invoiceItems.add(
+                        SupplierInvoiceItem(
+                            productId = item.productId,
+                            sku = item.sku,
+                            productName = item.productName,
+                            unit = item.unit,
+                            qty = qtyNow,
+                            costPrice = item.unitCostPrice,
+                            previousCostPrice = item.unitCostPrice,
+                            subtotal = qtyNow * item.unitCostPrice,
+                            conversionFactor = 1,
+                            baseQty = qtyNow
                         )
                     )
+                }
+            }
 
-                    idx++
-                    val stkId = scopedDocId("STK", targetBranchId, dateKey, baseStkSeq + idx)
-                    logWrites.add(
-                        db.collection("stock_logs").document(stkId) to mapOf(
-                            "id" to stkId,
-                            "clientId" to "$clientId-PO-$idx",
-                            "branchId" to targetBranchId,
-                            "branchName" to po.branchName,
-                            "productId" to item.productId,
-                            "productName" to item.productName,
-                            "sku" to item.sku,
-                            "type" to "IN",
-                            "qtyChange" to item.orderedQty,
-                            "stockBefore" to stockBefore,
-                            "stockAfter" to stockAfter,
-                            "referenceId" to po.id,
-                            "notes" to if (isBklDraft) {
-                                "Receipt PO BKL ${po.poNumber} langsung dari ${po.supplierName.ifBlank { "Supplier" }}"
-                            } else {
-                                "Terima PO ${po.poNumber} (${po.supplierName.ifBlank { "Pusat" }})"
-                            },
-                            "createdBy" to actor,
-                            "createdAt" to now,
-                            "updatedAt" to now,
-                            "isDeleted" to "FALSE",
-                            "_dk" to dateKey
-                        )
-                    )
-                    if (isBklDraft) {
-                        invoiceItems.add(
-                            SupplierInvoiceItem(
-                                productId = item.productId,
-                                sku = item.sku,
-                                productName = item.productName,
-                                unit = item.unit,
-                                qty = item.orderedQty,
-                                costPrice = item.unitCostPrice,
-                                previousCostPrice = item.unitCostPrice,
-                                subtotal = item.orderedQty * item.unitCostPrice,
-                                conversionFactor = 1,
-                                baseQty = item.orderedQty
-                            )
-                        )
+            if (idx == 0) {
+                throw ApiException("Isi minimal 1 produk dengan Qty diterima > 0.", code = "VALIDATION")
+            }
+
+            val allFullyReceived = updatedItems.all { it.receivedQty >= it.orderedQty }
+            val nextStatus = if (!isBklDraft || allFullyReceived || closePoNow) "RECEIVED" else "PARTIAL_RECEIVED"
+
+            if (isBklDraft) {
+                val invTotalAmt = invoiceItems.sumOf { it.subtotal }
+                val invTotalQty = invoiceItems.sumOf { it.qty }
+                if (isTempoMode) {
+                    if (paidAmountInput < 0.0 || paidAmountInput > invTotalAmt + 0.01) {
+                        throw ApiException("Nominal DP tidak boleh negatif atau melebihi total penerimaan (${FormatUtils.formatRupiah(invTotalAmt)}).", code = "VALIDATION")
+                    }
+                    if (cleanDueDate.isBlank() && paidAmountInput < invTotalAmt - 0.01) {
+                        throw ApiException("Tanggal jatuh tempo wajib diisi untuk faktur BKL Tempo.", code = "VALIDATION")
                     }
                 }
-
-                tx.set(stkCounterRef, mapOf("count" to (baseStkSeq + idx), "seq" to (baseStkSeq + idx), "updatedAt" to now), SetOptions.merge())
-                if (isBklDraft && fktCounterRef != null && nextFktSeq > 0L) {
-                    val invoiceDocId = "FKT-$dateKey-${nextFktSeq.toString().padStart(4, '0')}"
-                    val invTotalAmt = invoiceItems.sumOf { it.subtotal }
-                    val invTotalQty = invoiceItems.sumOf { it.qty }
-                    tx.set(fktCounterRef, mapOf("count" to nextFktSeq, "seq" to nextFktSeq, "updatedAt" to now), SetOptions.merge())
-                    tx.set(
-                        db.collection("supplier_invoices").document(invoiceDocId),
-                        mapOf(
-                            "id" to invoiceDocId,
-                            "clientId" to "$clientId-BKL",
-                            "invoiceNumber" to "BKL-${po.poNumber}",
-                            "invoiceDate" to FormatUtils.todayApiDate(),
-                            "supplierId" to po.supplierId,
-                            "supplierName" to po.supplierName,
-                            "branchId" to targetBranchId,
-                            "branchName" to po.branchName,
-                            "isBklInvoice" to "TRUE",
-                            "itemsJson" to FirestoreMappers.encodeSupplierInvoiceItemsToJson(invoiceItems),
-                            "totalAmount" to invTotalAmt,
-                            "totalQty" to invTotalQty,
-                            "recordAsExpense" to "FALSE",
-                            "expenseId" to "",
-                            "paymentStatus" to "PAID",
-                            "paidAmount" to invTotalAmt,
-                            "remainingDebt" to 0.0,
-                            "dueDate" to "",
-                            "notes" to "Faktur Receipt PO BKL ${po.poNumber}",
-                            "createdBy" to actor,
-                            "createdAt" to now,
-                            "updatedAt" to now,
-                            "isDeleted" to "FALSE",
-                            "_dk" to dateKey
-                        )
-                    )
+                val actualPaid = if (isTempoMode) paidAmountInput.coerceIn(0.0, invTotalAmt) else invTotalAmt
+                val actualRemaining = (invTotalAmt - actualPaid).coerceAtLeast(0.0)
+                val resolvedPayStatus = when {
+                    actualRemaining <= 0.01 -> "PAID"
+                    actualPaid > 0.01 -> "PARTIAL"
+                    else -> "UNPAID"
                 }
-                bsWrites.forEach { (r, d) -> tx.set(r, d, SetOptions.merge()) }
-                logWrites.forEach { (r, d) -> tx.set(r, d) }
-                tx.update(
+                val invoiceDocId = fastTimeUniqueDocId("FKT", "", dateKey, clientId)
+                val shortCode = clientId.replace("-", "").takeLast(4).uppercase()
+                val resolvedInvNo = cleanBklInvNo.ifBlank {
+                    if (nextStatus == "PARTIAL_RECEIVED" || po.status.equals("PARTIAL_RECEIVED", ignoreCase = true)) {
+                        "BKL-${po.poNumber}-$shortCode"
+                    } else {
+                        "BKL-${po.poNumber}"
+                    }
+                }
+                val invNotes = buildString {
+                    append("Faktur Receipt PO BKL ${po.poNumber}")
+                    if (nextStatus == "PARTIAL_RECEIVED") append(" (Parsial)")
+                    else if (closePoNow && !allFullyReceived) append(" (Parsial - PO Ditutup)")
+                    if (cleanReceiptNotes.isNotBlank()) append(" • $cleanReceiptNotes")
+                }
+                val invRef = db.collection("supplier_invoices").document(invoiceDocId)
+                val invData = mapOf<String, Any>(
+                    "id" to invoiceDocId,
+                    "clientId" to "$clientId-BKL",
+                    "invoiceNumber" to resolvedInvNo,
+                    "invoiceDate" to poBusinessDate,
+                    "supplierId" to po.supplierId,
+                    "supplierName" to po.supplierName,
+                    "branchId" to targetBranchId,
+                    "branchName" to po.branchName,
+                    "isBklInvoice" to "TRUE",
+                    "itemsJson" to FirestoreMappers.encodeSupplierInvoiceItemsToJson(invoiceItems),
+                    "totalAmount" to invTotalAmt,
+                    "totalQty" to invTotalQty,
+                    "recordAsExpense" to "FALSE",
+                    "expenseId" to "",
+                    "paymentStatus" to resolvedPayStatus,
+                    "paidAmount" to actualPaid,
+                    "remainingDebt" to if (resolvedPayStatus == "PAID") 0.0 else actualRemaining,
+                    "dueDate" to if (resolvedPayStatus == "PAID") "" else cleanDueDate,
+                    "notes" to invNotes,
+                    "createdBy" to actor,
+                    "createdAt" to now,
+                    "updatedAt" to now,
+                    "isDeleted" to "FALSE",
+                    "_dk" to dateKey
+                )
+                ops.add { b -> b.set(invRef, invData) }
+            }
+
+            // Re-verify PO status on server before commit to avoid double receipt
+            val recheckSnap = poRef.getFreshServerFirst()
+            if (recheckSnap.exists() && !recheckSnap.isSoftDeleted()) {
+                val recheckPo = FirestoreMappers.toPurchaseOrder(recheckSnap)
+                if (recheckPo.status.equals("RECEIVED", ignoreCase = true)) {
+                    throw ApiException("PO ${po.poNumber} sudah selesai diterima (RECEIVED).", code = "VALIDATION")
+                }
+            }
+
+            val mergedPoNotes = if (cleanReceiptNotes.isNotBlank()) {
+                listOf(po.notes.trim(), "Receipt ($poBusinessDate): $cleanReceiptNotes")
+                    .filter { it.isNotBlank() }
+                    .joinToString(" | ")
+            } else po.notes
+            ops.add { b ->
+                b.update(
                     poRef,
                     mapOf(
-                        "status" to "RECEIVED",
+                        "status" to nextStatus,
+                        "itemsJson" to FirestoreMappers.encodePurchaseOrderItemsToJson(updatedItems),
+                        "notes" to mergedPoNotes,
                         "receivedBy" to actor,
                         "receivedAt" to now,
                         "updatedAt" to now
                     )
                 )
+            }
 
-                po.copy(
-                    status = "RECEIVED",
-                    receivedBy = actor,
-                    receivedAt = now,
-                    updatedAt = now
-                )
-            }.await()
+            commitBatchOperations(ops)
+
+            po.copy(
+                status = nextStatus,
+                items = updatedItems,
+                notes = mergedPoNotes,
+                receivedBy = actor,
+                receivedAt = now,
+                updatedAt = now
+            )
         } catch (t: Throwable) {
             throw mapFirestoreException(t)
         }
@@ -9305,6 +9857,7 @@ class PosRepository(
         }
         val targetId = branchId.trim()
         if (targetId.isBlank()) throw ApiException("Cabang tujuan belum dipilih.", code = "VALIDATION")
+        requireActiveOpenStoreDay(targetId, isOnline)
 
         val branchSnap = db.collection("branches").document(targetId).getSmart(true)
         if (!branchSnap.exists() || branchSnap.isSoftDeleted()) {
@@ -9405,6 +9958,7 @@ class PosRepository(
         if (srcId.isBlank() || dstId.isBlank() || srcId == dstId) {
             throw ApiException("Pilih cabang sumber dan cabang tujuan yang berbeda.", code = "VALIDATION")
         }
+        requireActiveOpenStoreDay(dstId, isOnline)
         val srcMap = resolveBranchStocksMap(srcId, isOnline)
         val activeIds = srcMap.values.filter { it.isActiveAtBranch }.map { it.productId }.distinct()
         if (activeIds.isEmpty()) {
@@ -9463,9 +10017,10 @@ class PosRepository(
         }
         val dcBranch = resolveHeadOfficeBranch(true)
             ?: throw ApiException("Cabang Pusat / Distributor Center (HO) belum tersedia.", code = "VALIDATION")
+        val dcActiveDay = requireActiveOpenStoreDay(dcBranch.id, true)
         val now = FormatUtils.nowJakartaTimestamp()
-        val apiDate = FormatUtils.todayApiDate()
-        val dateKey = FormatUtils.todayDateKey()
+        val apiDate = dcActiveDay.businessDate
+        val dateKey = businessDateKey(apiDate)
         val actor = currentUsername()
         val cleanNotes = notes.trim()
 
@@ -9627,6 +10182,7 @@ class PosRepository(
 
         val dcBranch = resolveHeadOfficeBranch(true)
             ?: throw ApiException("Cabang Pusat / Distributor Center (HO) belum ditemukan.", code = "VALIDATION")
+        requireActiveOpenStoreDay(dcBranch.id, true)
         val supSnap = db.collection("suppliers").document(cleanSupId).getSmart(true)
         if (!supSnap.exists() || supSnap.isSoftDeleted()) {
             throw ApiException("Supplier tidak ditemukan.", code = "VALIDATION")
@@ -9656,9 +10212,10 @@ class PosRepository(
             )
         }
 
+        val dcBufferDay = requireActiveOpenStoreDay(dcBranch.id, true)
         val now = FormatUtils.nowJakartaTimestamp()
-        val apiDate = FormatUtils.todayApiDate()
-        val dateKey = FormatUtils.todayDateKey()
+        val apiDate = dcBufferDay.businessDate
+        val dateKey = businessDateKey(apiDate)
         val actor = currentUsername()
         val poId = "POB-$dateKey-${Random.nextInt(1000, 9999)}"
         val totalReq = merged.sumOf { it.requestedQty }
@@ -9716,6 +10273,7 @@ class PosRepository(
 
     suspend fun sendDcMasterPoToSupplier(masterPoId: String, isOnline: Boolean = true): DcMasterPo {
         requireDcManager()
+        requireActiveOpenStoreDay(activeBranchId(), isOnline)
         if (!isOnline) {
             throw ApiException("Mengirim Draft PO ke Supplier membutuhkan koneksi internet.", code = "OFFLINE", isNetworkError = true)
         }
@@ -9758,7 +10316,7 @@ class PosRepository(
         }
         val cleanMasterId = masterPoId.trim()
         val cleanInvoiceNo = invoiceNumber.trim()
-        val cleanInvoiceDate = invoiceDate.trim().ifBlank { FormatUtils.todayApiDate() }
+        val rawInvoiceDate = invoiceDate.trim()
         val cleanNotes = notes.trim()
         if (cleanInvoiceNo.isBlank()) {
             throw ApiException("Nomor faktur supplier wajib diisi agar sesuai fisik barang.", code = "VALIDATION")
@@ -9778,8 +10336,17 @@ class PosRepository(
             throw ApiException("Isi minimal 1 SKU dengan Qty fisik diterima > 0 sebelum simpan Receipt.", code = "VALIDATION")
         }
 
+        val preMasterSnap = db.collection("dc_master_pos").document(cleanMasterId).getSmart(true)
+        val preDcBranchId = if (preMasterSnap.exists() && !preMasterSnap.isSoftDeleted()) {
+            FirestoreMappers.toDcMasterPo(preMasterSnap).dcBranchId.ifBlank { resolveHeadOfficeBranchIdFallback() }
+        } else {
+            resolveHeadOfficeBranchIdFallback()
+        }
+        val dcReceiptDay = requireActiveOpenStoreDay(preDcBranchId.ifBlank { activeBranchId() }, true)
+        val dcBusinessDate = dcReceiptDay.businessDate
+        val cleanInvoiceDate = rawInvoiceDate.ifBlank { dcBusinessDate }
         val now = FormatUtils.nowJakartaTimestamp()
-        val dateKey = FormatUtils.todayDateKey()
+        val dateKey = businessDateKey(dcBusinessDate)
         val invCompDate = FormatUtils.toComparableDateKey(cleanInvoiceDate).ifBlank { dateKey }
         val actor = currentUsername()
         val clientId = FormatUtils.generateClientId()
@@ -9904,6 +10471,7 @@ class PosRepository(
                             "clientId" to "$clientId-${prod.id}-$idx",
                             "branchId" to dcBranchId,
                             "branchName" to dcBranchName,
+                            "businessDate" to dcBusinessDate,
                             "productId" to prod.id,
                             "productName" to prod.name,
                             "sku" to prod.sku,
@@ -10134,315 +10702,349 @@ class PosRepository(
             throw ApiException("Retur Cabang ke DC dibuat oleh toko cabang retail, bukan gudang DC.", code = "VALIDATION")
         }
 
+        val brActiveDay = requireActiveOpenStoreDay(resolvedBranchId, true)
+        val brBusinessDate = brActiveDay.businessDate
+        val dcBusinessDate = if (cleanCode == "BL" && cleanBlCond == "SAVE_AT_BRANCH") {
+            requireActiveOpenStoreDay(dcBranch.id, true).businessDate
+        } else {
+            resolveBranchBusinessDateOrFallback(dcBranch.id, brBusinessDate, true)
+        }
+        val dcDateKey = businessDateKey(dcBusinessDate)
         val now = FormatUtils.nowJakartaTimestamp()
-        val apiDate = FormatUtils.todayApiDate()
-        val dateKey = FormatUtils.todayDateKey()
+        val apiDate = brBusinessDate
+        val dateKey = businessDateKey(brBusinessDate)
         val actor = currentUsername()
         val clientId = FormatUtils.generateClientId()
         val cleanNotes = notes.trim()
         val distinctIds = mergedInputs.map { it.productId }.distinct()
 
         return try {
-            db.runTransaction { tx ->
-                val branchRef = db.collection("branches").document(resolvedBranchId)
-                val trfRef = cleanRefId.takeIf { it.isNotBlank() }?.let { db.collection("stock_transfers").document(it) }
-                val retCounterRef = db.collection("_counters").document("RDC_$dateKey")
-                val brStkCounterRef = db.collection("_counters").document(scopedCounterDocId("STK", resolvedBranchId, dateKey))
-                val dcStkCounterRef = db.collection("_counters").document(scopedCounterDocId("STK", dcBranch.id, dateKey))
-                val prodRefs = distinctIds.associateWith { db.collection("products").document(it) }
-                val brBsRefs = distinctIds.associateWith { db.collection("branch_stocks").document(branchStockDocId(resolvedBranchId, it)) }
-                val dcBsRefs = distinctIds.associateWith { db.collection("branch_stocks").document(branchStockDocId(dcBranch.id, it)) }
+            val branchRef = db.collection("branches").document(resolvedBranchId)
+            val trfRef = cleanRefId.takeIf { it.isNotBlank() }?.let { db.collection("stock_transfers").document(it) }
+            val brBsDocIds = distinctIds.associateWith { branchStockDocId(resolvedBranchId, it) }
+            val dcBsDocIds = distinctIds.associateWith { branchStockDocId(dcBranch.id, it) }
+            val brBsRefs = brBsDocIds.mapValues { (_, docId) -> db.collection("branch_stocks").document(docId) }
+            val dcBsRefs = dcBsDocIds.mapValues { (_, docId) -> db.collection("branch_stocks").document(docId) }
 
-                // ALL READS
-                val branchSnap = tx.get(branchRef)
-                val trfSnap = trfRef?.let { tx.get(it) }
-                val retCounterSnap = tx.get(retCounterRef)
-                val brStkCounterSnap = tx.get(brStkCounterRef)
-                val dcStkCounterSnap = tx.get(dcStkCounterRef)
-                val prodSnaps = prodRefs.mapValues { (_, r) -> tx.get(r) }
-                val brBsSnaps = brBsRefs.mapValues { (_, r) -> tx.get(r) }
-                val dcBsSnaps = dcBsRefs.mapValues { (_, r) -> tx.get(r) }
-
-                if (!branchSnap.exists() || branchSnap.isSoftDeleted()) {
-                    throw ApiException("Cabang tidak ditemukan.", code = "VALIDATION")
+            // PARALLEL PRE-READS
+            val pre = coroutineScope {
+                val brDef = async { branchRef.getSmart(true) }
+                val trfDef = async { trfRef?.getSmart(true) }
+                val prodDef = async { fetchDocumentsByIdsParallel("products", distinctIds, isOnline = true) }
+                val brBsDef = async { fetchDocumentsByIdsParallel("branch_stocks", brBsDocIds.values, isOnline = true) }
+                val dcBsDef = async {
+                    if (cleanCode == "BL" && cleanBlCond == "SAVE_AT_BRANCH") {
+                        fetchDocumentsByIdsParallel("branch_stocks", dcBsDocIds.values, isOnline = true)
+                    } else emptyMap()
                 }
-                val storeBranch = FirestoreMappers.toBranch(branchSnap)
-                val refTransfer = if (trfSnap != null) {
-                    if (!trfSnap.exists() || trfSnap.isSoftDeleted()) {
-                        throw ApiException("Faktur Draft Kiriman DC referensi tidak ditemukan.", code = "VALIDATION")
-                    }
-                    val parsed = FirestoreMappers.toStockTransfer(trfSnap)
-                    if (!parsed.status.equals("RECEIVED", ignoreCase = true)) {
-                        throw ApiException("Simpan Receipt draft kiriman ${parsed.transferNumber} di cabang terlebih dahulu sebelum membuat retur $cleanCode.", code = "VALIDATION")
-                    }
-                    if (parsed.targetBranchId != resolvedBranchId) {
-                        throw ApiException("Faktur Draft ${parsed.transferNumber} bukan kiriman ke cabang ${storeBranch.name}.", code = "VALIDATION")
-                    }
-                    parsed
-                } else null
+                arrayOf(brDef.await(), trfDef.await(), prodDef.await(), brBsDef.await(), dcBsDef.await())
+            }
+            val branchSnap = pre[0] as DocumentSnapshot
+            val trfSnap = pre[1] as DocumentSnapshot?
+            @Suppress("UNCHECKED_CAST")
+            val prodSnaps = pre[2] as Map<String, DocumentSnapshot>
+            @Suppress("UNCHECKED_CAST")
+            val brBsSnapsByDoc = pre[3] as Map<String, DocumentSnapshot>
+            @Suppress("UNCHECKED_CAST")
+            val dcBsSnapsByDoc = pre[4] as Map<String, DocumentSnapshot>
 
-                val receiptTs = when {
-                    refTransfer == null -> 0L
-                    refTransfer.receiptTimestampMillis > 0L -> refTransfer.receiptTimestampMillis
-                    else -> FormatUtils.parseTimestampMillis(refTransfer.receivedAt)
+            if (!branchSnap.exists() || branchSnap.isSoftDeleted()) {
+                throw ApiException("Cabang tidak ditemukan.", code = "VALIDATION")
+            }
+            val storeBranch = FirestoreMappers.toBranch(branchSnap)
+            val refTransfer = if (trfSnap != null) {
+                if (!trfSnap.exists() || trfSnap.isSoftDeleted()) {
+                    throw ApiException("Faktur Draft Kiriman DC referensi tidak ditemukan.", code = "VALIDATION")
                 }
-                val isOver24h = if (cleanCode == "BTA" && receiptTs > 0L) {
-                    (System.currentTimeMillis() - receiptTs) > 24L * 60L * 60L * 1000L
-                } else false
-
-                val initialStatus = when {
-                    cleanCode == "BTA" && isOver24h -> "PENDING_BTA_AUTH"
-                    cleanCode == "BL" && cleanBlCond == "SAVE_AT_BRANCH" -> "BL_SAVED_AT_BRANCH"
-                    else -> "DRAFT_AT_DC"
+                val parsed = FirestoreMappers.toStockTransfer(trfSnap)
+                if (!parsed.status.equals("RECEIVED", ignoreCase = true)) {
+                    throw ApiException("Simpan Receipt draft kiriman ${parsed.transferNumber} di cabang terlebih dahulu sebelum membuat retur $cleanCode.", code = "VALIDATION")
                 }
+                if (parsed.targetBranchId != resolvedBranchId) {
+                    throw ApiException("Faktur Draft ${parsed.transferNumber} bukan kiriman ke cabang ${storeBranch.name}.", code = "VALIDATION")
+                }
+                parsed
+            } else null
 
-                val nextRetSeq = readCounterSeq(retCounterSnap) + 1L
-                val retId = "RDC-$dateKey-${nextRetSeq.toString().padStart(4, '0')}"
-                val baseBrSeq = readCounterSeq(brStkCounterSnap)
-                val baseDcSeq = readCounterSeq(dcStkCounterSnap)
+            val receiptTs = when {
+                refTransfer == null -> 0L
+                refTransfer.receiptTimestampMillis > 0L -> refTransfer.receiptTimestampMillis
+                else -> FormatUtils.parseTimestampMillis(refTransfer.receivedAt)
+            }
+            val isOver24h = if (cleanCode == "BTA" && receiptTs > 0L) {
+                (System.currentTimeMillis() - receiptTs) > 24L * 60L * 60L * 1000L
+            } else false
 
-                val returnItems = mutableListOf<BranchReturnItem>()
-                val bsWrites = mutableListOf<Pair<DocumentReference, Map<String, Any>>>()
-                val logWrites = mutableListOf<Pair<DocumentReference, Map<String, Any>>>()
-                var brIdx = 0
-                var dcIdx = 0
+            val initialStatus = when {
+                cleanCode == "BTA" && isOver24h -> "PENDING_BTA_AUTH"
+                cleanCode == "BL" && cleanBlCond == "SAVE_AT_BRANCH" -> "BL_SAVED_AT_BRANCH"
+                else -> "DRAFT_AT_DC"
+            }
 
-                mergedInputs.forEach { input ->
-                    val pSnap = prodSnaps[input.productId]
-                    if (pSnap == null || !pSnap.exists() || pSnap.isSoftDeleted()) {
-                        throw ApiException("Produk ${input.productId} tidak ditemukan.", code = "VALIDATION")
-                    }
-                    val prod = FirestoreMappers.toProduct(pSnap)
-                    val brSnap = brBsSnaps[prod.id]
-                    val brBs = if (brSnap != null && brSnap.exists() && !brSnap.isSoftDeleted()) FirestoreMappers.toBranchStock(brSnap) else null
-                    val dcSnap = dcBsSnaps[prod.id]
-                    val dcBs = if (dcSnap != null && dcSnap.exists() && !dcSnap.isSoftDeleted()) FirestoreMappers.toBranchStock(dcSnap) else null
-                    val cost = if (input.unitCostPrice > 0.0) input.unitCostPrice else prod.costPrice
+            val retId = fastTimeUniqueDocId("RDC", "", dateKey, clientId)
+            val returnItems = mutableListOf<BranchReturnItem>()
+            val ops = mutableListOf<(WriteBatch) -> Unit>()
+            var brIdx = 0
+            var dcIdx = 0
 
-                    returnItems.add(
-                        BranchReturnItem(
-                            productId = prod.id,
-                            sku = prod.sku,
-                            productName = prod.name,
-                            unit = prod.unit,
-                            qty = input.qty,
-                            unitCostPrice = cost,
-                            subtotal = input.qty * cost,
-                            reason = input.reason.trim().ifBlank { cleanNotes }
-                        )
+            mergedInputs.forEach { input ->
+                val pSnap = prodSnaps[input.productId]
+                if (pSnap == null || !pSnap.exists() || pSnap.isSoftDeleted()) {
+                    throw ApiException("Produk ${input.productId} tidak ditemukan.", code = "VALIDATION")
+                }
+                val prod = FirestoreMappers.toProduct(pSnap)
+                val brSnap = brBsSnapsByDoc[brBsDocIds[prod.id]]
+                val brBs = if (brSnap != null && brSnap.exists() && !brSnap.isSoftDeleted()) FirestoreMappers.toBranchStock(brSnap) else null
+                val dcSnap = dcBsSnapsByDoc[dcBsDocIds[prod.id]]
+                val dcBs = if (dcSnap != null && dcSnap.exists() && !dcSnap.isSoftDeleted()) FirestoreMappers.toBranchStock(dcSnap) else null
+                val cost = if (input.unitCostPrice > 0.0) input.unitCostPrice else prod.costPrice
+
+                returnItems.add(
+                    BranchReturnItem(
+                        productId = prod.id,
+                        sku = prod.sku,
+                        productName = prod.name,
+                        unit = prod.unit,
+                        qty = input.qty,
+                        unitCostPrice = cost,
+                        subtotal = input.qty * cost,
+                        reason = input.reason.trim().ifBlank { cleanNotes }
                     )
+                )
 
-                    when (initialStatus) {
-                        "DRAFT_AT_DC" -> {
-                            // BTA <= 24h, BRP, BKE deduct store stock immediately (BL RETURN_TO_DC wasn't in store stock yet)
-                            if (cleanCode in setOf("BTA", "BRP", "BKE")) {
-                                val brBefore = brBs?.stock ?: 0
-                                if (brBefore < input.qty) {
-                                    throw ApiException(
-                                        "Stok cabang \"${prod.name}\" ($brBefore) tidak mencukupi untuk retur $cleanCode (${input.qty}).",
-                                        code = "VALIDATION"
-                                    )
-                                }
-                                val brAfter = brBefore - input.qty
-                                bsWrites.add(
-                                    brBsRefs[prod.id]!! to mapOf(
+                when (initialStatus) {
+                    "DRAFT_AT_DC" -> {
+                        // BTA <= 24h, BRP, BKE deduct store stock immediately (BL RETURN_TO_DC wasn't in store stock yet)
+                        if (cleanCode in setOf("BTA", "BRP", "BKE")) {
+                            val brBefore = brBs?.stock ?: 0
+                            if (brBefore < input.qty) {
+                                throw ApiException(
+                                    "Stok cabang \"${prod.name}\" ($brBefore) tidak mencukupi untuk retur $cleanCode (${input.qty}).",
+                                    code = "VALIDATION"
+                                )
+                            }
+                            val brAfter = brBefore - input.qty
+                            val brRef = brBsRefs[prod.id]!!
+                            ops.add { b ->
+                                b.set(
+                                    brRef,
+                                    mapOf(
+                                        "branchName" to storeBranch.name,
+                                        "stock" to FieldValue.increment(-input.qty.toLong()),
+                                        "isActiveAtBranch" to "TRUE",
+                                        "updatedAt" to now,
+                                        "isDeleted" to "FALSE"
+                                    ),
+                                    SetOptions.merge()
+                                )
+                            }
+                            brIdx++
+                            val brStkId = fastTimeUniqueDocId("STK", resolvedBranchId, dateKey, clientId, "BR${brIdx.toString().padStart(2, '0')}")
+                            val logType = "RETURN_$cleanCode"
+                            val refPart = if (refTransfer != null) " (Ref ${refTransfer.transferNumber})" else " (Tanpa Ref)"
+                            val brLogRef = db.collection("stock_logs").document(brStkId)
+                            val brLogData = mapOf<String, Any>(
+                                "id" to brStkId,
+                                "clientId" to "$clientId-BR-$brIdx",
+                                "branchId" to resolvedBranchId,
+                                "branchName" to storeBranch.name,
+                                "businessDate" to brBusinessDate,
+                                "productId" to prod.id,
+                                "productName" to prod.name,
+                                "sku" to prod.sku,
+                                "type" to logType,
+                                "qtyChange" to -input.qty,
+                                "stockBefore" to brBefore,
+                                "stockAfter" to brAfter,
+                                "referenceId" to retId,
+                                "notes" to "Retur $cleanCode ke DC $retId$refPart",
+                                "createdBy" to actor,
+                                "createdAt" to now,
+                                "updatedAt" to now,
+                                "isDeleted" to "FALSE",
+                                "_dk" to dateKey
+                            )
+                            ops.add { b -> b.set(brLogRef, brLogData) }
+                        }
+                    }
+                    "BL_SAVED_AT_BRANCH" -> {
+                        // BL condition 1: Branch keeps excess (+BL_IN), DC deducts (-BL_DC_OUT)
+                        val brBefore = brBs?.stock ?: 0
+                        val brAfter = brBefore + input.qty
+                        val dcBefore = dcBs?.stock ?: 0
+                        val dcReserved = dcBs?.reservedQty ?: 0
+                        val dcAvail = (dcBefore - dcReserved).coerceAtLeast(0)
+                        if (dcAvail < input.qty) {
+                            throw ApiException(
+                                "Stok DC siap pakai \"${prod.name}\" ($dcAvail) tidak cukup untuk potong saldo BL (${input.qty}).",
+                                code = "VALIDATION"
+                            )
+                        }
+                        val dcAfter = dcBefore - input.qty
+
+                        val brRef = brBsRefs[prod.id]!!
+                        if (brBs != null) {
+                            ops.add { b ->
+                                b.set(
+                                    brRef,
+                                    mapOf(
+                                        "branchName" to storeBranch.name,
+                                        "stock" to FieldValue.increment(input.qty.toLong()),
+                                        "isActiveAtBranch" to "TRUE",
+                                        "updatedAt" to now,
+                                        "isDeleted" to "FALSE"
+                                    ),
+                                    SetOptions.merge()
+                                )
+                            }
+                        } else {
+                            ops.add { b ->
+                                b.set(
+                                    brRef,
+                                    mapOf(
                                         "id" to branchStockDocId(resolvedBranchId, prod.id),
                                         "branchId" to resolvedBranchId,
                                         "branchName" to storeBranch.name,
                                         "productId" to prod.id,
-                                        "stock" to brAfter,
+                                        "stock" to input.qty,
                                         "isActiveAtBranch" to "TRUE",
                                         "updatedAt" to now,
                                         "isDeleted" to "FALSE"
-                                    )
-                                )
-                                brIdx++
-                                val brStkId = scopedDocId("STK", resolvedBranchId, dateKey, baseBrSeq + brIdx)
-                                val logType = "RETURN_$cleanCode"
-                                val refPart = if (refTransfer != null) " (Ref ${refTransfer.transferNumber})" else " (Tanpa Ref)"
-                                logWrites.add(
-                                    db.collection("stock_logs").document(brStkId) to mapOf(
-                                        "id" to brStkId,
-                                        "clientId" to "$clientId-BR-$brIdx",
-                                        "branchId" to resolvedBranchId,
-                                        "branchName" to storeBranch.name,
-                                        "productId" to prod.id,
-                                        "productName" to prod.name,
-                                        "sku" to prod.sku,
-                                        "type" to logType,
-                                        "qtyChange" to -input.qty,
-                                        "stockBefore" to brBefore,
-                                        "stockAfter" to brAfter,
-                                        "referenceId" to retId,
-                                        "notes" to "Retur $cleanCode ke DC $retId$refPart",
-                                        "createdBy" to actor,
-                                        "createdAt" to now,
-                                        "updatedAt" to now,
-                                        "isDeleted" to "FALSE",
-                                        "_dk" to dateKey
-                                    )
+                                    ),
+                                    SetOptions.merge()
                                 )
                             }
                         }
-                        "BL_SAVED_AT_BRANCH" -> {
-                            // BL condition 1: Branch keeps excess (+BL_IN), DC deducts (-BL_DC_OUT)
-                            val brBefore = brBs?.stock ?: 0
-                            val brAfter = brBefore + input.qty
-                            val dcBefore = dcBs?.stock ?: 0
-                            val dcReserved = dcBs?.reservedQty ?: 0
-                            val dcAvail = (dcBefore - dcReserved).coerceAtLeast(0)
-                            if (dcAvail < input.qty) {
-                                throw ApiException(
-                                    "Stok DC siap pakai \"${prod.name}\" ($dcAvail) tidak cukup untuk potong saldo BL (${input.qty}).",
-                                    code = "VALIDATION"
+                        val dcRef = dcBsRefs[prod.id]!!
+                        ops.add { b ->
+                            b.update(
+                                dcRef,
+                                mapOf(
+                                    "stock" to FieldValue.increment(-input.qty.toLong()),
+                                    "updatedAt" to now
                                 )
-                            }
-                            val dcAfter = dcBefore - input.qty
+                            )
+                        }
+                        brIdx++
+                        val brStkId = fastTimeUniqueDocId("STK", resolvedBranchId, dateKey, clientId, "BI${brIdx.toString().padStart(2, '0')}")
+                        val brLogRef = db.collection("stock_logs").document(brStkId)
+                        val brLogData = mapOf<String, Any>(
+                            "id" to brStkId,
+                            "clientId" to "$clientId-BLIN-$brIdx",
+                            "branchId" to resolvedBranchId,
+                            "branchName" to storeBranch.name,
+                            "businessDate" to brBusinessDate,
+                            "productId" to prod.id,
+                            "productName" to prod.name,
+                            "sku" to prod.sku,
+                            "type" to "BL_IN",
+                            "qtyChange" to input.qty,
+                            "stockBefore" to brBefore,
+                            "stockAfter" to brAfter,
+                            "referenceId" to retId,
+                            "notes" to "Simpan Barang Lebih BL $retId (Ref ${refTransfer?.transferNumber.orEmpty()})",
+                            "createdBy" to actor,
+                            "createdAt" to now,
+                            "updatedAt" to now,
+                            "isDeleted" to "FALSE",
+                            "_dk" to dateKey
+                        )
+                        ops.add { b -> b.set(brLogRef, brLogData) }
 
-                            bsWrites.add(
-                                brBsRefs[prod.id]!! to mapOf(
-                                    "id" to branchStockDocId(resolvedBranchId, prod.id),
-                                    "branchId" to resolvedBranchId,
-                                    "branchName" to storeBranch.name,
-                                    "productId" to prod.id,
-                                    "stock" to brAfter,
-                                    "isActiveAtBranch" to "TRUE",
-                                    "updatedAt" to now,
-                                    "isDeleted" to "FALSE"
-                                )
-                            )
-                            bsWrites.add(
-                                dcBsRefs[prod.id]!! to mapOf(
-                                    "id" to branchStockDocId(dcBranch.id, prod.id),
-                                    "branchId" to dcBranch.id,
-                                    "branchName" to dcBranch.name,
-                                    "productId" to prod.id,
-                                    "stock" to dcAfter,
-                                    "updatedAt" to now,
-                                    "isDeleted" to "FALSE"
-                                )
-                            )
-                            brIdx++
-                            val brStkId = scopedDocId("STK", resolvedBranchId, dateKey, baseBrSeq + brIdx)
-                            logWrites.add(
-                                db.collection("stock_logs").document(brStkId) to mapOf(
-                                    "id" to brStkId,
-                                    "clientId" to "$clientId-BLIN-$brIdx",
-                                    "branchId" to resolvedBranchId,
-                                    "branchName" to storeBranch.name,
-                                    "productId" to prod.id,
-                                    "productName" to prod.name,
-                                    "sku" to prod.sku,
-                                    "type" to "BL_IN",
-                                    "qtyChange" to input.qty,
-                                    "stockBefore" to brBefore,
-                                    "stockAfter" to brAfter,
-                                    "referenceId" to retId,
-                                    "notes" to "Simpan Barang Lebih BL $retId (Ref ${refTransfer?.transferNumber.orEmpty()})",
-                                    "createdBy" to actor,
-                                    "createdAt" to now,
-                                    "updatedAt" to now,
-                                    "isDeleted" to "FALSE",
-                                    "_dk" to dateKey
-                                )
-                            )
-                            dcIdx++
-                            val dcStkId = scopedDocId("STK", dcBranch.id, dateKey, baseDcSeq + dcIdx)
-                            logWrites.add(
-                                db.collection("stock_logs").document(dcStkId) to mapOf(
-                                    "id" to dcStkId,
-                                    "clientId" to "$clientId-BLDC-$dcIdx",
-                                    "branchId" to dcBranch.id,
-                                    "branchName" to dcBranch.name,
-                                    "productId" to prod.id,
-                                    "productName" to prod.name,
-                                    "sku" to prod.sku,
-                                    "type" to "BL_DC_OUT",
-                                    "qtyChange" to -input.qty,
-                                    "stockBefore" to dcBefore,
-                                    "stockAfter" to dcAfter,
-                                    "referenceId" to retId,
-                                    "notes" to "Potong stok DC (BL disimpan ${storeBranch.name}) $retId (Ref ${refTransfer?.transferNumber.orEmpty()})",
-                                    "createdBy" to actor,
-                                    "createdAt" to now,
-                                    "updatedAt" to now,
-                                    "isDeleted" to "FALSE",
-                                    "_dk" to dateKey
-                                )
-                            )
-                        }
+                        dcIdx++
+                        val dcStkId = fastTimeUniqueDocId("STK", dcBranch.id, dcDateKey, clientId, "BO${dcIdx.toString().padStart(2, '0')}")
+                        val dcLogRef = db.collection("stock_logs").document(dcStkId)
+                        val dcLogData = mapOf<String, Any>(
+                            "id" to dcStkId,
+                            "clientId" to "$clientId-BLDC-$dcIdx",
+                            "branchId" to dcBranch.id,
+                            "branchName" to dcBranch.name,
+                            "businessDate" to dcBusinessDate,
+                            "productId" to prod.id,
+                            "productName" to prod.name,
+                            "sku" to prod.sku,
+                            "type" to "BL_DC_OUT",
+                            "qtyChange" to -input.qty,
+                            "stockBefore" to dcBefore,
+                            "stockAfter" to dcAfter,
+                            "referenceId" to retId,
+                            "notes" to "Potong stok DC (BL disimpan ${storeBranch.name}) $retId (Ref ${refTransfer?.transferNumber.orEmpty()})",
+                            "createdBy" to actor,
+                            "createdAt" to now,
+                            "updatedAt" to now,
+                            "isDeleted" to "FALSE",
+                            "_dk" to dcDateKey
+                        )
+                        ops.add { b -> b.set(dcLogRef, dcLogData) }
                     }
                 }
+            }
 
-                val totalQty = returnItems.sumOf { it.qty }
-                val totalCost = returnItems.sumOf { it.subtotal }
+            val totalQty = returnItems.sumOf { it.qty }
+            val totalCost = returnItems.sumOf { it.subtotal }
 
-                tx.set(retCounterRef, mapOf("count" to nextRetSeq, "seq" to nextRetSeq, "updatedAt" to now), SetOptions.merge())
-                if (brIdx > 0) tx.set(brStkCounterRef, mapOf("count" to (baseBrSeq + brIdx), "seq" to (baseBrSeq + brIdx), "updatedAt" to now), SetOptions.merge())
-                if (dcIdx > 0) tx.set(dcStkCounterRef, mapOf("count" to (baseDcSeq + dcIdx), "seq" to (baseDcSeq + dcIdx), "updatedAt" to now), SetOptions.merge())
-                bsWrites.forEach { (r, d) -> tx.set(r, d, SetOptions.merge()) }
-                logWrites.forEach { (r, d) -> tx.set(r, d) }
+            val retData = mapOf(
+                "id" to retId,
+                "returnNumber" to retId,
+                "returnDate" to apiDate,
+                "branchId" to resolvedBranchId,
+                "branchName" to storeBranch.name,
+                "dcBranchId" to dcBranch.id,
+                "dcBranchName" to dcBranch.name,
+                "returnCode" to cleanCode,
+                "blCondition" to cleanBlCond,
+                "refTransferId" to (refTransfer?.id.orEmpty()),
+                "refTransferNumber" to (refTransfer?.transferNumber.orEmpty()),
+                "refReceiptTimestampMillis" to receiptTs,
+                "isOver24h" to FirestoreMappers.boolToFlag(isOver24h),
+                "status" to initialStatus,
+                "itemsJson" to FirestoreMappers.encodeBranchReturnItemsToJson(returnItems),
+                "totalQty" to totalQty,
+                "totalCostValue" to totalCost,
+                "notes" to cleanNotes,
+                "btaAuthorizedBy" to "",
+                "btaAuthorizedAt" to "",
+                "dcDecisionBy" to "",
+                "dcDecisionAt" to "",
+                "dcRejectReason" to "",
+                "storeDisputeReason" to "",
+                "storeAcceptedAt" to "",
+                "ownerResolvedBy" to "",
+                "ownerResolvedAt" to "",
+                "ownerResolveNote" to "",
+                "createdBy" to actor,
+                "createdAt" to now,
+                "updatedAt" to now,
+                "isDeleted" to "FALSE"
+            )
+            val retDocRef = db.collection("branch_returns").document(retId)
+            ops.add { b -> b.set(retDocRef, retData) }
 
-                val retData = mapOf(
-                    "id" to retId,
-                    "returnNumber" to retId,
-                    "returnDate" to apiDate,
-                    "branchId" to resolvedBranchId,
-                    "branchName" to storeBranch.name,
-                    "dcBranchId" to dcBranch.id,
-                    "dcBranchName" to dcBranch.name,
-                    "returnCode" to cleanCode,
-                    "blCondition" to cleanBlCond,
-                    "refTransferId" to (refTransfer?.id.orEmpty()),
-                    "refTransferNumber" to (refTransfer?.transferNumber.orEmpty()),
-                    "refReceiptTimestampMillis" to receiptTs,
-                    "isOver24h" to FirestoreMappers.boolToFlag(isOver24h),
-                    "status" to initialStatus,
-                    "itemsJson" to FirestoreMappers.encodeBranchReturnItemsToJson(returnItems),
-                    "totalQty" to totalQty,
-                    "totalCostValue" to totalCost,
-                    "notes" to cleanNotes,
-                    "btaAuthorizedBy" to "",
-                    "btaAuthorizedAt" to "",
-                    "dcDecisionBy" to "",
-                    "dcDecisionAt" to "",
-                    "dcRejectReason" to "",
-                    "storeDisputeReason" to "",
-                    "storeAcceptedAt" to "",
-                    "ownerResolvedBy" to "",
-                    "ownerResolvedAt" to "",
-                    "ownerResolveNote" to "",
-                    "createdBy" to actor,
-                    "createdAt" to now,
-                    "updatedAt" to now,
-                    "isDeleted" to "FALSE"
-                )
-                tx.set(db.collection("branch_returns").document(retId), retData)
+            commitBatchOperations(ops)
 
-                BranchReturn(
-                    id = retId,
-                    returnNumber = retId,
-                    returnDate = apiDate,
-                    branchId = resolvedBranchId,
-                    branchName = storeBranch.name,
-                    dcBranchId = dcBranch.id,
-                    dcBranchName = dcBranch.name,
-                    returnCode = cleanCode,
-                    blCondition = cleanBlCond,
-                    refTransferId = refTransfer?.id.orEmpty(),
-                    refTransferNumber = refTransfer?.transferNumber.orEmpty(),
-                    refReceiptTimestampMillis = receiptTs,
-                    isOver24h = isOver24h,
-                    status = initialStatus,
-                    items = returnItems,
-                    totalQty = totalQty,
-                    totalCostValue = totalCost,
-                    notes = cleanNotes,
-                    createdBy = actor,
-                    createdAt = now,
-                    updatedAt = now
-                )
-            }.await()
+            BranchReturn(
+                id = retId,
+                returnNumber = retId,
+                returnDate = apiDate,
+                branchId = resolvedBranchId,
+                branchName = storeBranch.name,
+                dcBranchId = dcBranch.id,
+                dcBranchName = dcBranch.name,
+                returnCode = cleanCode,
+                blCondition = cleanBlCond,
+                refTransferId = refTransfer?.id.orEmpty(),
+                refTransferNumber = refTransfer?.transferNumber.orEmpty(),
+                refReceiptTimestampMillis = receiptTs,
+                isOver24h = isOver24h,
+                status = initialStatus,
+                items = returnItems,
+                totalQty = totalQty,
+                totalCostValue = totalCost,
+                notes = cleanNotes,
+                createdBy = actor,
+                createdAt = now,
+                updatedAt = now
+            )
         } catch (t: Throwable) {
             throw mapFirestoreException(t)
         }
@@ -10452,8 +11054,13 @@ class PosRepository(
         requireDcManager()
         if (!isOnline) throw ApiException("Otorisasi BTA > 24 jam membutuhkan koneksi internet.", code = "OFFLINE", isNetworkError = true)
         val cleanId = returnId.trim()
+        val preAuthSnap = db.collection("branch_returns").document(cleanId).getSmart(true)
+        if (!preAuthSnap.exists() || preAuthSnap.isSoftDeleted()) throw ApiException("Retur tidak ditemukan.", code = "VALIDATION")
+        val preAuthRet = FirestoreMappers.toBranchReturn(preAuthSnap)
+        val authActiveDay = requireActiveOpenStoreDay(preAuthRet.branchId.ifBlank { activeBranchId() }, true)
+        val authBusinessDate = authActiveDay.businessDate
         val now = FormatUtils.nowJakartaTimestamp()
-        val dateKey = FormatUtils.todayDateKey()
+        val dateKey = businessDateKey(authBusinessDate)
         val actor = currentUsername()
         val clientId = FormatUtils.generateClientId()
 
@@ -10496,6 +11103,7 @@ class PosRepository(
                             "clientId" to "$clientId-BTAA-$idx",
                             "branchId" to ret.branchId,
                             "branchName" to ret.branchName,
+                            "businessDate" to authBusinessDate,
                             "productId" to item.productId,
                             "productName" to item.productName,
                             "sku" to item.sku,
@@ -10541,158 +11149,237 @@ class PosRepository(
         requireDcManager()
         if (!isOnline) throw ApiException("Receipt retur di DC membutuhkan koneksi internet.", code = "OFFLINE", isNetworkError = true)
         val cleanId = returnId.trim()
+        val preDcRetSnap = db.collection("branch_returns").document(cleanId).getSmart(true)
+        if (!preDcRetSnap.exists() || preDcRetSnap.isSoftDeleted()) throw ApiException("Dokumen retur tidak ditemukan.", code = "VALIDATION")
+        val preDcRet = FirestoreMappers.toBranchReturn(preDcRetSnap)
+        val preDcId = preDcRet.dcBranchId.ifBlank { resolveHeadOfficeBranchIdFallback() }.ifBlank { activeBranchId() }
+        val dcRetActiveDay = requireActiveOpenStoreDay(preDcId, true)
+        val dcRetBusinessDate = dcRetActiveDay.businessDate
         val now = FormatUtils.nowJakartaTimestamp()
-        val dateKey = FormatUtils.todayDateKey()
+        val dateKey = businessDateKey(dcRetBusinessDate)
         val actor = currentUsername()
         val clientId = FormatUtils.generateClientId()
         val isOwnerResolve = resolvedByOwnerNote.isNotBlank()
 
         return try {
-            db.runTransaction { tx ->
-                val retRef = db.collection("branch_returns").document(cleanId)
-                val retSnap = tx.get(retRef)
-                if (!retSnap.exists() || retSnap.isSoftDeleted()) throw ApiException("Dokumen retur tidak ditemukan.", code = "VALIDATION")
-                val ret = FirestoreMappers.toBranchReturn(retSnap)
-                val allowed = setOf("DRAFT_AT_DC", "DISPUTED_BACK_TO_DC", "REJECTED_DRAFT_TO_STORE")
-                if (ret.status.uppercase() !in allowed) {
-                    throw ApiException("Retur ${ret.returnNumber} berstatus ${ret.status} dan tidak dapat di-Receipt DC.", code = "VALIDATION")
-                }
+            val retRef = db.collection("branch_returns").document(cleanId)
+            val retSnap = retRef.getFreshServerFirst()
+            if (!retSnap.exists() || retSnap.isSoftDeleted()) throw ApiException("Dokumen retur tidak ditemukan.", code = "VALIDATION")
+            val ret = FirestoreMappers.toBranchReturn(retSnap)
+            val allowed = setOf("DRAFT_AT_DC", "DISPUTED_BACK_TO_DC", "REJECTED_DRAFT_TO_STORE")
+            if (ret.status.uppercase() !in allowed) {
+                throw ApiException("Retur ${ret.returnNumber} berstatus ${ret.status} dan tidak dapat di-Receipt DC.", code = "VALIDATION")
+            }
 
-                val dcId = ret.dcBranchId.ifBlank { resolveHeadOfficeBranchIdFallback() }
-                val dcName = ret.dcBranchName.ifBlank { branchesCacheNameOrFallback(dcId).ifBlank { "Distributor Center" } }
-                val dcStkCounterRef = db.collection("_counters").document(scopedCounterDocId("STK", dcId, dateKey))
-                val prodIds = ret.items.map { it.productId }.distinct()
-                val dcBsRefs = prodIds.associateWith { db.collection("branch_stocks").document(branchStockDocId(dcId, it)) }
+            val dcId = ret.dcBranchId.ifBlank { resolveHeadOfficeBranchIdFallback() }
+            val dcName = ret.dcBranchName.ifBlank { branchesCacheNameOrFallback(dcId).ifBlank { "Distributor Center" } }
+            val prodIds = ret.items.map { it.productId }.distinct()
+            val dcBsDocIds = prodIds.associateWith { branchStockDocId(dcId, it) }
+            val dcBsRefs = dcBsDocIds.mapValues { (_, docId) -> db.collection("branch_stocks").document(docId) }
 
-                val stkCounterSnap = tx.get(dcStkCounterRef)
-                val dcBsSnaps = dcBsRefs.mapValues { (_, r) -> tx.get(r) }
-                val baseSeq = readCounterSeq(stkCounterSnap)
+            // PARALLEL BATCH PRE-READ
+            val dcBsSnapsByDoc = fetchDocumentsByIdsParallel("branch_stocks", dcBsDocIds.values, isOnline = true)
 
-                val bsWrites = mutableListOf<Pair<DocumentReference, Map<String, Any>>>()
-                val logWrites = mutableListOf<Pair<DocumentReference, Map<String, Any>>>()
-                val badStockWrites = mutableListOf<Pair<DocumentReference, Map<String, Any>>>()
-                var idx = 0
+            val ops = mutableListOf<(WriteBatch) -> Unit>()
+            var idx = 0
 
-                val isBadStockType = ret.returnCode in setOf("BRP", "BKE")
-                ret.items.forEachIndexed { itemIdx, item ->
-                    val bsSnap = dcBsSnaps[item.productId]
-                    val bs = if (bsSnap != null && bsSnap.exists() && !bsSnap.isSoftDeleted()) FirestoreMappers.toBranchStock(bsSnap) else null
-                    if (isBadStockType) {
-                        val nextBad = (bs?.badStockQty ?: 0) + item.qty
-                        bsWrites.add(
-                            dcBsRefs[item.productId]!! to mapOf(
-                                "id" to branchStockDocId(dcId, item.productId),
-                                "branchId" to dcId,
-                                "branchName" to dcName,
-                                "productId" to item.productId,
-                                "stock" to (bs?.stock ?: 0),
-                                "badStockQty" to nextBad,
-                                "isActiveAtBranch" to "TRUE",
-                                "updatedAt" to now,
-                                "isDeleted" to "FALSE"
+            val isBadStockType = ret.returnCode in setOf("BRP", "BKE")
+            ret.items.forEachIndexed { itemIdx, item ->
+                val bsSnap = dcBsSnapsByDoc[dcBsDocIds[item.productId]]
+                val bs = if (bsSnap != null && bsSnap.exists() && !bsSnap.isSoftDeleted()) FirestoreMappers.toBranchStock(bsSnap) else null
+                val dcRef = dcBsRefs[item.productId]!!
+                if (isBadStockType) {
+                    val prevBad = bs?.badStockQty ?: 0
+                    val nextBad = prevBad + item.qty
+                    if (bs != null) {
+                        ops.add { b ->
+                            b.set(
+                                dcRef,
+                                mapOf(
+                                    "branchName" to dcName,
+                                    "badStockQty" to FieldValue.increment(item.qty.toLong()),
+                                    "isActiveAtBranch" to "TRUE",
+                                    "updatedAt" to now,
+                                    "isDeleted" to "FALSE"
+                                ),
+                                SetOptions.merge()
                             )
-                        )
-                        val badId = "BS-${ret.id}-${itemIdx + 1}"
-                        badStockWrites.add(
-                            db.collection("dc_bad_stocks").document(badId) to mapOf(
-                                "id" to badId,
-                                "dcBranchId" to dcId,
-                                "sourceBranchId" to ret.branchId,
-                                "sourceBranchName" to ret.branchName,
-                                "sourceReturnId" to ret.id,
-                                "sourceReturnNumber" to ret.returnNumber,
-                                "returnCode" to ret.returnCode,
-                                "refTransferNumber" to ret.refTransferNumber,
-                                "productId" to item.productId,
-                                "sku" to item.sku,
-                                "productName" to item.productName,
-                                "unit" to item.unit,
-                                "qty" to item.qty,
-                                "unitCostPrice" to item.unitCostPrice,
-                                "totalLossCost" to (item.qty * item.unitCostPrice),
-                                "reason" to item.reason.ifBlank { ret.notes },
-                                "status" to "ACTIVE",
-                                "dispositionNotes" to "",
-                                "createdBy" to actor,
-                                "createdAt" to now,
-                                "resolvedBy" to "",
-                                "resolvedAt" to "",
-                                "isDeleted" to "FALSE"
-                            )
-                        )
+                        }
                     } else {
-                        // BTA or BL(RETURN_TO_DC) -> restore sellable DC stock
-                        val dcBefore = bs?.stock ?: 0
-                        val dcAfter = dcBefore + item.qty
-                        bsWrites.add(
-                            dcBsRefs[item.productId]!! to mapOf(
-                                "id" to branchStockDocId(dcId, item.productId),
-                                "branchId" to dcId,
-                                "branchName" to dcName,
-                                "productId" to item.productId,
-                                "stock" to dcAfter,
-                                "isActiveAtBranch" to "TRUE",
-                                "updatedAt" to now,
-                                "isDeleted" to "FALSE"
+                        ops.add { b ->
+                            b.set(
+                                dcRef,
+                                mapOf(
+                                    "id" to branchStockDocId(dcId, item.productId),
+                                    "branchId" to dcId,
+                                    "branchName" to dcName,
+                                    "productId" to item.productId,
+                                    "stock" to 0,
+                                    "badStockQty" to item.qty,
+                                    "isActiveAtBranch" to "TRUE",
+                                    "updatedAt" to now,
+                                    "isDeleted" to "FALSE"
+                                ),
+                                SetOptions.merge()
                             )
-                        )
-                        idx++
-                        val stkId = scopedDocId("STK", dcId, dateKey, baseSeq + idx)
-                        val logType = if (ret.returnCode == "BL") "RETURN_BL_IN" else "RETURN_BTA_IN"
-                        logWrites.add(
-                            db.collection("stock_logs").document(stkId) to mapOf(
-                                "id" to stkId,
-                                "clientId" to "$clientId-DCIN-$idx",
-                                "branchId" to dcId,
-                                "branchName" to dcName,
-                                "productId" to item.productId,
-                                "productName" to item.productName,
-                                "sku" to item.sku,
-                                "type" to logType,
-                                "qtyChange" to item.qty,
-                                "stockBefore" to dcBefore,
-                                "stockAfter" to dcAfter,
-                                "referenceId" to ret.id,
-                                "notes" to "Receipt Retur ${ret.returnCode} dari ${ret.branchName} (${ret.returnNumber})",
-                                "createdBy" to actor,
-                                "createdAt" to now,
-                                "updatedAt" to now,
-                                "isDeleted" to "FALSE",
-                                "_dk" to dateKey
-                            )
-                        )
+                        }
                     }
+                    val badId = "BS-${ret.id}-${itemIdx + 1}"
+                    val badRef = db.collection("dc_bad_stocks").document(badId)
+                    val badData = mapOf<String, Any>(
+                        "id" to badId,
+                        "dcBranchId" to dcId,
+                        "sourceBranchId" to ret.branchId,
+                        "sourceBranchName" to ret.branchName,
+                        "sourceReturnId" to ret.id,
+                        "sourceReturnNumber" to ret.returnNumber,
+                        "returnCode" to ret.returnCode,
+                        "refTransferNumber" to ret.refTransferNumber,
+                        "productId" to item.productId,
+                        "sku" to item.sku,
+                        "productName" to item.productName,
+                        "unit" to item.unit,
+                        "qty" to item.qty,
+                        "unitCostPrice" to item.unitCostPrice,
+                        "totalLossCost" to (item.qty * item.unitCostPrice),
+                        "reason" to item.reason.ifBlank { ret.notes },
+                        "status" to "ACTIVE",
+                        "dispositionNotes" to "",
+                        "createdBy" to actor,
+                        "createdAt" to now,
+                        "resolvedBy" to "",
+                        "resolvedAt" to "",
+                        "isDeleted" to "FALSE"
+                    )
+                    ops.add { b -> b.set(badRef, badData, SetOptions.merge()) }
+
+                    val badLogId = "BSL-$dateKey-${ret.id}-${itemIdx + 1}"
+                    val badLogRef = db.collection("dc_bad_stock_logs").document(badLogId)
+                    val badLogData = mapOf<String, Any>(
+                        "id" to badLogId,
+                        "dcBranchId" to dcId,
+                        "businessDate" to dcRetBusinessDate,
+                        "badStockId" to badId,
+                        "sourceBranchId" to ret.branchId,
+                        "sourceBranchName" to ret.branchName,
+                        "sourceReturnNumber" to ret.returnNumber,
+                        "returnCode" to ret.returnCode,
+                        "productId" to item.productId,
+                        "sku" to item.sku,
+                        "productName" to item.productName,
+                        "unit" to item.unit,
+                        "type" to "BAD_IN",
+                        "qtyChange" to item.qty,
+                        "badStockBefore" to prevBad,
+                        "badStockAfter" to nextBad,
+                        "unitCostPrice" to item.unitCostPrice,
+                        "totalLossCost" to (item.qty * item.unitCostPrice),
+                        "notes" to "Masuk Bad Stock dari ${ret.branchName} (${ret.returnNumber} / ${ret.returnCode})${if (item.reason.isNotBlank()) " - ${item.reason}" else ""}",
+                        "createdBy" to actor,
+                        "createdAt" to now,
+                        "_dk" to dateKey,
+                        "isDeleted" to "FALSE"
+                    )
+                    ops.add { b -> b.set(badLogRef, badLogData, SetOptions.merge()) }
+                } else {
+                    // BTA or BL(RETURN_TO_DC) -> restore sellable DC stock
+                    val dcBefore = bs?.stock ?: 0
+                    val dcAfter = dcBefore + item.qty
+                    if (bs != null) {
+                        ops.add { b ->
+                            b.set(
+                                dcRef,
+                                mapOf(
+                                    "branchName" to dcName,
+                                    "stock" to FieldValue.increment(item.qty.toLong()),
+                                    "isActiveAtBranch" to "TRUE",
+                                    "updatedAt" to now,
+                                    "isDeleted" to "FALSE"
+                                ),
+                                SetOptions.merge()
+                            )
+                        }
+                    } else {
+                        ops.add { b ->
+                            b.set(
+                                dcRef,
+                                mapOf(
+                                    "id" to branchStockDocId(dcId, item.productId),
+                                    "branchId" to dcId,
+                                    "branchName" to dcName,
+                                    "productId" to item.productId,
+                                    "stock" to item.qty,
+                                    "isActiveAtBranch" to "TRUE",
+                                    "updatedAt" to now,
+                                    "isDeleted" to "FALSE"
+                                ),
+                                SetOptions.merge()
+                            )
+                        }
+                    }
+                    idx++
+                    val stkId = fastTimeUniqueDocId("STK", dcId, dateKey, clientId, "DC${idx.toString().padStart(2, '0')}")
+                    val logType = if (ret.returnCode == "BL") "RETURN_BL_IN" else "RETURN_BTA_IN"
+                    val logRef = db.collection("stock_logs").document(stkId)
+                    val logData = mapOf<String, Any>(
+                        "id" to stkId,
+                        "clientId" to "$clientId-DCIN-$idx",
+                        "branchId" to dcId,
+                        "branchName" to dcName,
+                        "businessDate" to dcRetBusinessDate,
+                        "productId" to item.productId,
+                        "productName" to item.productName,
+                        "sku" to item.sku,
+                        "type" to logType,
+                        "qtyChange" to item.qty,
+                        "stockBefore" to dcBefore,
+                        "stockAfter" to dcAfter,
+                        "referenceId" to ret.id,
+                        "notes" to "Receipt Retur ${ret.returnCode} dari ${ret.branchName} (${ret.returnNumber})",
+                        "createdBy" to actor,
+                        "createdAt" to now,
+                        "updatedAt" to now,
+                        "isDeleted" to "FALSE",
+                        "_dk" to dateKey
+                    )
+                    ops.add { b -> b.set(logRef, logData) }
                 }
+            }
 
-                if (idx > 0) tx.set(dcStkCounterRef, mapOf("count" to (baseSeq + idx), "seq" to (baseSeq + idx), "updatedAt" to now), SetOptions.merge())
-                bsWrites.forEach { (r, d) -> tx.set(r, d, SetOptions.merge()) }
-                logWrites.forEach { (r, d) -> tx.set(r, d) }
-                badStockWrites.forEach { (r, d) -> tx.set(r, d, SetOptions.merge()) }
-
-                val finalStatus = if (isOwnerResolve) "RESOLVED_OWNER_DC" else "RECEIVED_BY_DC"
-                val updates = linkedMapOf<String, Any>(
-                    "status" to finalStatus,
-                    "dcDecisionBy" to actor,
-                    "dcDecisionAt" to now,
-                    "updatedAt" to now
-                )
-                if (isOwnerResolve) {
-                    updates["ownerResolvedBy"] = actor
-                    updates["ownerResolvedAt"] = now
-                    updates["ownerResolveNote"] = resolvedByOwnerNote.trim()
+            // Re-verify status on server right before commit to prevent double DC receipt
+            val recheckSnap = retRef.getFreshServerFirst()
+            if (recheckSnap.exists() && !recheckSnap.isSoftDeleted()) {
+                val recheckStatus = FirestoreMappers.toBranchReturn(recheckSnap).status
+                if (recheckStatus.uppercase() !in allowed) {
+                    throw ApiException("Retur ${ret.returnNumber} sudah berstatus $recheckStatus.", code = "VALIDATION")
                 }
-                tx.update(retRef, updates)
+            }
 
-                ret.copy(
-                    status = finalStatus,
-                    dcDecisionBy = actor,
-                    dcDecisionAt = now,
-                    ownerResolvedBy = if (isOwnerResolve) actor else ret.ownerResolvedBy,
-                    ownerResolvedAt = if (isOwnerResolve) now else ret.ownerResolvedAt,
-                    ownerResolveNote = if (isOwnerResolve) resolvedByOwnerNote.trim() else ret.ownerResolveNote,
-                    updatedAt = now
-                )
-            }.await()
+            val finalStatus = if (isOwnerResolve) "RESOLVED_OWNER_DC" else "RECEIVED_BY_DC"
+            val updates = linkedMapOf<String, Any>(
+                "status" to finalStatus,
+                "dcDecisionBy" to actor,
+                "dcDecisionAt" to now,
+                "updatedAt" to now
+            )
+            if (isOwnerResolve) {
+                updates["ownerResolvedBy"] = actor
+                updates["ownerResolvedAt"] = now
+                updates["ownerResolveNote"] = resolvedByOwnerNote.trim()
+            }
+            ops.add { b -> b.update(retRef, updates) }
+
+            commitBatchOperations(ops)
+
+            ret.copy(
+                status = finalStatus,
+                dcDecisionBy = actor,
+                dcDecisionAt = now,
+                ownerResolvedBy = if (isOwnerResolve) actor else ret.ownerResolvedBy,
+                ownerResolvedAt = if (isOwnerResolve) now else ret.ownerResolvedAt,
+                ownerResolveNote = if (isOwnerResolve) resolvedByOwnerNote.trim() else ret.ownerResolveNote,
+                updatedAt = now
+            )
         } catch (t: Throwable) {
             throw mapFirestoreException(t)
         }
@@ -10712,6 +11399,8 @@ class PosRepository(
         val snap = ref.getSmart(true)
         if (!snap.exists() || snap.isSoftDeleted()) throw ApiException("Dokumen retur tidak ditemukan.", code = "VALIDATION")
         val ret = FirestoreMappers.toBranchReturn(snap)
+        val dcId = ret.dcBranchId.ifBlank { resolveHeadOfficeBranchIdFallback().ifBlank { activeBranchId() } }
+        requireActiveOpenStoreDay(dcId, true)
         if (ret.status !in setOf("DRAFT_AT_DC", "DISPUTED_BACK_TO_DC")) {
             throw ApiException("Hanya draft retur di DC yang dapat ditolak ke cabang.", code = "VALIDATION")
         }
@@ -10743,8 +11432,16 @@ class PosRepository(
         requireAdmin()
         if (!isOnline) throw ApiException("Konfirmasi terima tolak retur membutuhkan koneksi internet.", code = "OFFLINE", isNetworkError = true)
         val cleanId = returnId.trim()
+        val preAcceptSnap = db.collection("branch_returns").document(cleanId).getSmart(true)
+        if (!preAcceptSnap.exists() || preAcceptSnap.isSoftDeleted()) throw ApiException("Dokumen retur tidak ditemukan.", code = "VALIDATION")
+        val preAcceptRet = FirestoreMappers.toBranchReturn(preAcceptSnap)
+        val acceptActiveDay = requireActiveOpenStoreDay(preAcceptRet.branchId.ifBlank { activeBranchId() }, true)
+        val acceptBusinessDate = acceptActiveDay.businessDate
+        val preAcceptDcId = preAcceptRet.dcBranchId.ifBlank { resolveHeadOfficeBranchIdFallback() }
+        val acceptDcBusinessDate = resolveBranchBusinessDateOrFallback(preAcceptDcId, acceptBusinessDate, true)
+        val acceptDcDateKey = businessDateKey(acceptDcBusinessDate)
         val now = FormatUtils.nowJakartaTimestamp()
-        val dateKey = FormatUtils.todayDateKey()
+        val dateKey = businessDateKey(acceptBusinessDate)
         val actor = currentUsername()
         val clientId = FormatUtils.generateClientId()
         val currentBid = activeBranchId()
@@ -10821,6 +11518,7 @@ class PosRepository(
                             "clientId" to "$clientId-RRA-$brIdx",
                             "branchId" to ret.branchId,
                             "branchName" to ret.branchName,
+                            "businessDate" to acceptBusinessDate,
                             "productId" to item.productId,
                             "productName" to item.productName,
                             "sku" to item.sku,
@@ -10857,6 +11555,7 @@ class PosRepository(
                                 "clientId" to "$clientId-BLDCR-$dcIdx",
                                 "branchId" to dcId,
                                 "branchName" to dcName,
+                                "businessDate" to acceptDcBusinessDate,
                                 "productId" to item.productId,
                                 "productName" to item.productName,
                                 "sku" to item.sku,
@@ -10870,7 +11569,7 @@ class PosRepository(
                                 "createdAt" to now,
                                 "updatedAt" to now,
                                 "isDeleted" to "FALSE",
-                                "_dk" to dateKey
+                                "_dk" to acceptDcDateKey
                             )
                         )
                     }
@@ -10928,6 +11627,7 @@ class PosRepository(
         if (!isCurrentDcManager() && ret.branchId != activeBranchId()) {
             throw ApiException("Hanya cabang ${ret.branchName} yang dapat menyanggah retur ini.", code = "FORBIDDEN")
         }
+        requireActiveOpenStoreDay(ret.branchId.ifBlank { activeBranchId() }, true)
         val now = FormatUtils.nowJakartaTimestamp()
         ref.update(
             mapOf(
@@ -10974,6 +11674,19 @@ class PosRepository(
         return list
     }
 
+    suspend fun getDcBadStockLogs(
+        isOnline: Boolean = true
+    ): List<DcBadStockLog> {
+        requireDcManager()
+        val snap = runCatching {
+            db.collection("dc_bad_stock_logs").getSmart(isOnline)
+        }.getOrNull() ?: return emptyList()
+        return snap.documents
+            .filterNot { it.isSoftDeleted() }
+            .map(FirestoreMappers::toDcBadStockLog)
+            .sortedWith(compareByDescending<DcBadStockLog> { it.createdAt }.thenByDescending { it.id })
+    }
+
     suspend fun disposeDcBadStock(
         badStockId: String,
         actionStatus: String, // WRITTEN_OFF | CLAIMED_SUPPLIER
@@ -10986,8 +11699,19 @@ class PosRepository(
         if (cleanAction !in setOf("WRITTEN_OFF", "CLAIMED_SUPPLIER")) {
             throw ApiException("Aksi disposisi wajib WRITTEN_OFF atau CLAIMED_SUPPLIER.", code = "VALIDATION")
         }
+        val preBadSnap = db.collection("dc_bad_stocks").document(badStockId.trim()).getSmart(true)
+        val targetDcId = if (preBadSnap.exists() && !preBadSnap.isSoftDeleted()) {
+            FirestoreMappers.toDcBadStockEntry(preBadSnap).dcBranchId
+        } else ""
+        val resolvedDcId = targetDcId.ifBlank { resolveHeadOfficeBranchIdFallback().ifBlank { activeBranchId() } }
+        val activeDispDay = requireActiveOpenStoreDay(resolvedDcId, true)
+        val dispBusinessDate = activeDispDay.businessDate
+        val dispDateKey = businessDateKey(dispBusinessDate)
         val now = FormatUtils.nowJakartaTimestamp()
         val actor = currentUsername()
+        val cleanNotes = notes.trim()
+        val logType = if (cleanAction == "CLAIMED_SUPPLIER") "BAD_CLAIM_SUPPLIER" else "BAD_WRITE_OFF"
+        val logLabel = if (cleanAction == "CLAIMED_SUPPLIER") "Klaim Supplier" else "Pemusnahan"
 
         return try {
             db.runTransaction { tx ->
@@ -11001,7 +11725,8 @@ class PosRepository(
                 val bsRef = db.collection("branch_stocks").document(branchStockDocId(entry.dcBranchId, entry.productId))
                 val bsSnap = tx.get(bsRef)
                 val bs = if (bsSnap.exists() && !bsSnap.isSoftDeleted()) FirestoreMappers.toBranchStock(bsSnap) else null
-                val nextBad = ((bs?.badStockQty ?: 0) - entry.qty).coerceAtLeast(0)
+                val prevBad = bs?.badStockQty ?: 0
+                val nextBad = (prevBad - entry.qty).coerceAtLeast(0)
 
                 if (bsSnap.exists()) {
                     tx.update(bsRef, mapOf("badStockQty" to nextBad, "updatedAt" to now))
@@ -11010,14 +11735,46 @@ class PosRepository(
                     ref,
                     mapOf(
                         "status" to cleanAction,
-                        "dispositionNotes" to notes.trim(),
+                        "dispositionNotes" to cleanNotes,
                         "resolvedBy" to actor,
                         "resolvedAt" to now
                     )
                 )
+                val badLogId = "BSL-$dispDateKey-${entry.id}-${cleanAction.take(3)}"
+                tx.set(
+                    db.collection("dc_bad_stock_logs").document(badLogId),
+                    mapOf(
+                        "id" to badLogId,
+                        "dcBranchId" to entry.dcBranchId,
+                        "businessDate" to dispBusinessDate,
+                        "badStockId" to entry.id,
+                        "sourceBranchId" to entry.sourceBranchId,
+                        "sourceBranchName" to entry.sourceBranchName,
+                        "sourceReturnNumber" to entry.sourceReturnNumber,
+                        "returnCode" to entry.returnCode,
+                        "productId" to entry.productId,
+                        "sku" to entry.sku,
+                        "productName" to entry.productName,
+                        "unit" to entry.unit,
+                        "type" to logType,
+                        "qtyChange" to -entry.qty,
+                        "badStockBefore" to prevBad,
+                        "badStockAfter" to nextBad,
+                        "unitCostPrice" to entry.unitCostPrice,
+                        "totalLossCost" to entry.totalLossCost,
+                        "notes" to buildString {
+                            append("$logLabel Bad Stock (${entry.sourceReturnNumber} / ${entry.sourceBranchName})")
+                            if (cleanNotes.isNotBlank()) append(" - $cleanNotes")
+                        },
+                        "createdBy" to actor,
+                        "createdAt" to now,
+                        "_dk" to dispDateKey,
+                        "isDeleted" to "FALSE"
+                    )
+                )
                 entry.copy(
                     status = cleanAction,
-                    dispositionNotes = notes.trim(),
+                    dispositionNotes = cleanNotes,
                     resolvedBy = actor,
                     resolvedAt = now
                 )

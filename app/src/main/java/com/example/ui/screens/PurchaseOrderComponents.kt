@@ -30,6 +30,8 @@ import androidx.compose.material.icons.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -203,6 +205,7 @@ fun PurchaseOrderListModal(
                         "CONSOLIDATED_TO_DC" -> Triple("GABUNG PO INDUK", InfoBlue, InfoBlueBg)
                         "READY_TO_DISPATCH" -> Triple("SIAP KIRIM DC", NeonGreen, NeonGreenDim)
                         "APPROVED_IN_TRANSIT" -> Triple("DIKIRIM • DRAFT DC", InfoBlue, InfoBlueBg)
+                        "PARTIAL_RECEIVED" -> Triple("TERIMA PARSIAL BKL", WarningAmber, WarningAmberBg)
                         "RECEIVED" -> Triple("DITERIMA", NeonGreen, NeonGreenDim)
                         else -> Triple("DITOLAK", DangerRed, DangerRedBg)
                     }
@@ -213,7 +216,7 @@ fun PurchaseOrderListModal(
                         else -> "MANUAL"
                     }
                     val actionNeeded = (isOwner && po.status in setOf("SUBMITTED", "READY_TO_DISPATCH")) ||
-                        ((isOwner || po.branchId == activeBranchId) && po.status in setOf("APPROVED_IN_TRANSIT", "BKL_DRAFT_SUPPLIER"))
+                        ((isOwner || po.branchId == activeBranchId) && po.status in setOf("APPROVED_IN_TRANSIT", "BKL_DRAFT_SUPPLIER", "PARTIAL_RECEIVED"))
                     GlassCard(
                         highlighted = actionNeeded,
                         onClick = { onSelectPo(po) },
@@ -280,8 +283,12 @@ fun CreatePurchaseOrderModal(
     onSubmit: (branchId: String, supplierId: String, items: List<PurchaseOrderItemInput>, notes: String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val activeBranches = remember(branches) { branches.filter { it.isActive } }
-    var branchId by remember(activeBranchId) { mutableStateOf(activeBranchId.ifBlank { activeBranches.firstOrNull()?.id.orEmpty() }) }
+    val activeBranches = remember(branches) { branches.filter { it.isActive && !it.isHeadOffice } }
+    var branchId by remember(activeBranchId, activeBranches) {
+        val initial = activeBranches.firstOrNull { it.id == activeBranchId }?.id
+            ?: activeBranches.firstOrNull()?.id.orEmpty()
+        mutableStateOf(initial)
+    }
     var supplierId by remember(suppliers) { mutableStateOf(suppliers.firstOrNull { it.isActive }?.id.orEmpty()) }
     var searchQuery by remember { mutableStateOf("") }
     var notes by remember { mutableStateOf("") }
@@ -486,6 +493,7 @@ fun PurchaseOrderDetailModal(
     po: PurchaseOrder,
     activeBranchId: String,
     isOwner: Boolean,
+    canOverrideReceive: Boolean = isOwner,
     isSubmitting: Boolean,
     storeSettings: StoreSettings = StoreSettings(),
     onFeedbackToast: (String, Boolean) -> Unit = { _, _ -> },
@@ -493,9 +501,20 @@ fun PurchaseOrderDetailModal(
     onDispatchFromDc: (String) -> Unit = {},
     onReject: (String, String) -> Unit,
     onReceive: (String) -> Unit,
+    onReceiveBkl: (
+        poId: String,
+        receivedQtyByProduct: Map<String, Int>,
+        invoiceNumber: String,
+        paymentStatus: String,
+        paidAmount: Double,
+        dueDate: String,
+        notes: String,
+        closePoNow: Boolean
+    ) -> Unit = { id, _, _, _, _, _, _, _ -> onReceive(id) },
     onDismiss: () -> Unit
 ) {
     var rejectReason by remember { mutableStateOf("") }
+    var showBklReceiptDialog by remember { mutableStateOf(false) }
     val isBklPo = po.isBklPo || po.status.equals("BKL_DRAFT_SUPPLIER", ignoreCase = true) || po.poType.contains("BKL", ignoreCase = true)
     val (stLabel, stColor, stBg) = when (po.status.uppercase()) {
         "BKL_DRAFT_SUPPLIER" -> Triple("DRAFT BKL -> SUPPLIER", WarningAmber, WarningAmberBg)
@@ -503,6 +522,7 @@ fun PurchaseOrderDetailModal(
         "CONSOLIDATED_TO_DC" -> Triple("DIGABUNG KE PO INDUK DC", InfoBlue, InfoBlueBg)
         "READY_TO_DISPATCH" -> Triple("STOK DC READY • SIAP KIRIM", NeonGreen, NeonGreenDim)
         "APPROVED_IN_TRANSIT" -> Triple("DISETUJUI • DALAM PERJALANAN", InfoBlue, InfoBlueBg)
+        "PARTIAL_RECEIVED" -> Triple("TERIMA PARSIAL BKL", WarningAmber, WarningAmberBg)
         "RECEIVED" -> Triple("BARANG DITERIMA", NeonGreen, NeonGreenDim)
         else -> Triple("DITOLAK", DangerRed, DangerRedBg)
     }
@@ -576,6 +596,15 @@ fun PurchaseOrderDetailModal(
                         }
                         Column(horizontalAlignment = Alignment.End) {
                             Text("${item.orderedQty} ${item.unit}", style = MaterialTheme.typography.titleSmall, fontFamily = JetBrainsMono, color = NeonGreen)
+                            if (item.receivedQty > 0) {
+                                val done = item.receivedQty >= item.orderedQty
+                                Text(
+                                    text = "Masuk ${item.receivedQty}/${item.orderedQty}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = JetBrainsMono,
+                                    color = if (done) NeonGreen else WarningAmber
+                                )
+                            }
                             Text(FormatUtils.formatRupiah(item.estimatedSubtotal), style = MaterialTheme.typography.labelSmall, fontFamily = JetBrainsMono, color = TextSecondary)
                         }
                     }
@@ -637,22 +666,255 @@ fun PurchaseOrderDetailModal(
             )
         }
 
-        val canReceivePo = (po.status == "APPROVED_IN_TRANSIT" || po.status == "BKL_DRAFT_SUPPLIER" || (isBklPo && po.status == "SUBMITTED")) &&
-            (isOwner || po.branchId == activeBranchId)
+        val canReceivePo = (po.status == "APPROVED_IN_TRANSIT" ||
+            po.status == "BKL_DRAFT_SUPPLIER" ||
+            (isBklPo && po.status in setOf("SUBMITTED", "PARTIAL_RECEIVED"))) &&
+            (canOverrideReceive || po.branchId == activeBranchId)
         if (canReceivePo) {
             Spacer(Modifier.height(12.dp))
             NeonPrimaryButton(
                 text = if (isBklPo) {
-                    "Simpan Receipt PO BKL (Supplier -> Stok ${po.branchName})"
+                    if (po.status == "PARTIAL_RECEIVED") {
+                        "Terima Sisa PO BKL (Parsial / Tempo)"
+                    } else {
+                        "Terima PO BKL (Cek Qty / Tempo)"
+                    }
                 } else {
                     "Simpan Draft (Receipt) PO ke Stok ${po.branchName}"
                 },
                 icon = Icons.Rounded.CheckCircle,
                 isLoading = isSubmitting,
-                onClick = { onReceive(po.id) },
+                onClick = {
+                    if (isBklPo) {
+                        showBklReceiptDialog = true
+                    } else {
+                        onReceive(po.id)
+                    }
+                },
                 modifier = Modifier.fillMaxWidth(),
                 testTag = "po_receive_button"
             )
+        }
+    }
+
+    if (showBklReceiptDialog && isBklPo) {
+        val qtyInputs = remember(po.id, po.status, po.items) {
+            mutableStateMapOf<String, String>().apply {
+                po.items.forEach { item ->
+                    val defaultQty = if (item.receivedQty > 0) item.remainingToReceiveQty else item.orderedQty
+                    put(item.productId, defaultQty.toString())
+                }
+            }
+        }
+        var invoiceNo by remember(po.id, po.status) { mutableStateOf("") }
+        var paymentMode by remember(po.id, po.status) { mutableStateOf("PAID") } // PAID | TEMPO
+        var dpText by remember(po.id, po.status) { mutableStateOf("") }
+        var dueDateText by remember(po.id, po.status) { mutableStateOf("") }
+        var receiptNotes by remember(po.id, po.status) { mutableStateOf("") }
+        var closePoNow by remember(po.id, po.status) { mutableStateOf(false) }
+
+        val qtyMap = po.items.associate { it.productId to (qtyInputs[it.productId]?.toIntOrNull() ?: 0).coerceAtLeast(0) }
+        val totalQtyNow = qtyMap.values.sum()
+        val totalAmtNow = po.items.sumOf { item -> (qtyMap[item.productId] ?: 0) * item.unitCostPrice }
+        val hasShortage = po.items.any { item -> item.receivedQty + (qtyMap[item.productId] ?: 0) < item.orderedQty }
+        val parsedDp = if (paymentMode == "TEMPO") (dpText.filter { it.isDigit() }.toDoubleOrNull() ?: 0.0) else totalAmtNow
+        val remainingDebt = (totalAmtNow - parsedDp).coerceAtLeast(0.0)
+        val tempoValid = paymentMode != "TEMPO" || (parsedDp <= totalAmtNow + 0.01 && (remainingDebt <= 0.01 || dueDateText.trim().isNotBlank()))
+
+        KasirModalDialog(
+            title = "Receipt PO BKL • ${po.poNumber}",
+            subtitle = "${po.supplierName.ifBlank { "Supplier BKL" }} → ${po.branchName}",
+            onDismiss = { showBklReceiptDialog = false }
+        ) {
+            Text(
+                text = "Sesuaikan qty fisik yang diterima. Isi 0 untuk barang yang belum datang (terima parsial).",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary
+            )
+            Spacer(Modifier.height(10.dp))
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                po.items.forEach { item ->
+                    val currentVal = qtyInputs[item.productId].orEmpty()
+                    val prevIn = item.receivedQty
+                    val rem = item.remainingToReceiveQty
+                    GlassCard(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(item.productName, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                                Text(
+                                    text = if (prevIn > 0) {
+                                        "Order ${item.orderedQty} • Sudah $prevIn • Sisa $rem ${item.unit}"
+                                    } else {
+                                        "Order ${item.orderedQty} ${item.unit} • HPP ${FormatUtils.formatRupiah(item.unitCostPrice)}"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (prevIn > 0 && rem > 0) WarningAmber else TextSecondary
+                                )
+                            }
+                            Box(modifier = Modifier.width(104.dp)) {
+                                KasirTextField(
+                                    value = currentVal,
+                                    onValueChange = { raw ->
+                                        qtyInputs[item.productId] = raw.filter { ch -> ch.isDigit() }.take(7)
+                                    },
+                                    label = "Qty (${item.unit})",
+                                    placeholder = "0",
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    testTag = "bkl_qty_${item.productId}"
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+            KasirTextField(
+                value = invoiceNo,
+                onValueChange = { invoiceNo = it.take(60) },
+                label = "No. Faktur Fisik Supplier (Opsional)",
+                placeholder = "Otomatis: BKL-${po.poNumber}",
+                testTag = "bkl_invoice_number_input"
+            )
+
+            Spacer(Modifier.height(10.dp))
+            Text("Status Pembayaran Faktur", style = MaterialTheme.typography.labelLarge, color = TextSecondary)
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                listOf("PAID" to "Lunas", "TEMPO" to "Tempo / DP").forEach { (mode, label) ->
+                    val selected = paymentMode == mode
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 42.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (selected) NeonGreenDim else BgElevated)
+                            .border(1.dp, if (selected) NeonGreenBorder else BorderGlass, RoundedCornerShape(10.dp))
+                            .clickable { paymentMode = mode }
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                            .testTag("bkl_pay_mode_${mode.lowercase()}")
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (selected) NeonGreen else TextSecondary,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                        )
+                    }
+                }
+            }
+
+            if (paymentMode == "TEMPO") {
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    KasirTextField(
+                        value = dpText,
+                        onValueChange = { raw -> dpText = raw.filter { ch -> ch.isDigit() }.take(12) },
+                        label = "DP Dibayar (Rp)",
+                        placeholder = "0",
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f),
+                        testTag = "bkl_dp_input"
+                    )
+                    KasirTextField(
+                        value = dueDateText,
+                        onValueChange = { dueDateText = it.take(10) },
+                        label = "Jatuh Tempo *",
+                        placeholder = "YYYY-MM-DD",
+                        modifier = Modifier.weight(1f),
+                        testTag = "bkl_due_date_input"
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "Sisa Hutang Faktur: ${FormatUtils.formatRupiah(remainingDebt)}",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontFamily = JetBrainsMono,
+                    color = if (remainingDebt > 0.0) WarningAmber else NeonGreen
+                )
+            }
+
+            Spacer(Modifier.height(10.dp))
+            KasirTextField(
+                value = receiptNotes,
+                onValueChange = { receiptNotes = it.take(160) },
+                label = "Catatan Penerimaan (Opsional)",
+                placeholder = "Contoh: 2 dus menyusul besok",
+                testTag = "bkl_receipt_notes_input"
+            )
+
+            if (hasShortage && totalQtyNow > 0) {
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(WarningAmberBg)
+                        .border(1.dp, WarningAmber.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                        .clickable { closePoNow = !closePoNow }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Checkbox(
+                        checked = closePoNow,
+                        onCheckedChange = { closePoNow = it },
+                        colors = CheckboxDefaults.colors(checkedColor = WarningAmber, uncheckedColor = WarningAmber)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = "Tutup PO sekarang (sisa kekurangan tidak dikirim lagi)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = WarningAmber
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+            GlassCard(modifier = Modifier.fillMaxWidth()) {
+                StoreDayMetricRow("Total Diterima Sekarang", "$totalQtyNow unit", valueColor = NeonGreen, bold = true)
+                StoreDayMetricRow("Nilai Faktur Sekarang", FormatUtils.formatRupiah(totalAmtNow), valueColor = NeonGreen, bold = true)
+                StoreDayMetricRow(
+                    "Status PO Setelah Simpan",
+                    if (!hasShortage || closePoNow) "RECEIVED (Selesai)" else "PARTIAL_RECEIVED (Parsial)",
+                    valueColor = if (!hasShortage || closePoNow) NeonGreen else WarningAmber
+                )
+            }
+
+            Spacer(Modifier.height(14.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                GlassSecondaryButton(
+                    text = "Batal",
+                    onClick = { showBklReceiptDialog = false },
+                    modifier = Modifier.weight(1f),
+                    testTag = "bkl_receipt_cancel"
+                )
+                NeonPrimaryButton(
+                    text = if (hasShortage && !closePoNow) "Simpan Parsial" else "Simpan Receipt",
+                    enabled = totalQtyNow > 0 && tempoValid && !isSubmitting,
+                    isLoading = isSubmitting,
+                    onClick = {
+                        showBklReceiptDialog = false
+                        onReceiveBkl(
+                            po.id,
+                            qtyMap,
+                            invoiceNo,
+                            paymentMode,
+                            parsedDp,
+                            dueDateText,
+                            receiptNotes,
+                            closePoNow
+                        )
+                    },
+                    modifier = Modifier.weight(1.3f),
+                    testTag = "bkl_receipt_confirm"
+                )
+            }
         }
     }
 }

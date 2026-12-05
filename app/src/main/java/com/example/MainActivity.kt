@@ -8,8 +8,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -36,6 +38,7 @@ import androidx.compose.material.icons.outlined.ReceiptLong
 import androidx.compose.material.icons.rounded.Analytics
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Inventory2
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PointOfSale
 import androidx.compose.material.icons.rounded.ReceiptLong
 import androidx.compose.material3.Badge
@@ -48,6 +51,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -304,6 +308,50 @@ private fun MainAuthenticatedScaffold(
                 .consumeWindowInsets(innerPadding)
                 .imePadding()
         ) {
+            if (!state.isStoreOpenForTransactions && state.activeBranchId.isNotBlank()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(com.example.ui.theme.WarningAmberBg)
+                        .padding(horizontal = 12.dp, vertical = 7.dp)
+                        .testTag("sod_locked_banner")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = "Toko terkunci",
+                            tint = com.example.ui.theme.WarningAmber,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Toko terkunci (Belum SOD / Sudah EOD) • Hanya preview & ekspor laporan aktif",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = com.example.ui.theme.WarningAmber,
+                            maxLines = 2
+                        )
+                    }
+                    if (state.currentUser?.isAdmin == true) {
+                        Spacer(Modifier.width(8.dp))
+                        TextButton(
+                            onClick = { viewModel.prepareStartOfDay() },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            modifier = Modifier.testTag("sod_locked_banner_button")
+                        ) {
+                            Text(
+                                text = "Buka SOD",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NeonGreen
+                            )
+                        }
+                    }
+                }
+            }
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 val resolvedTab = if (state.activeTab == MainTab.POS && state.isCashierBlocked) {
                     if (state.isAdminDc) MainTab.PRODUCTS else MainTab.REPORTS
@@ -426,6 +474,7 @@ private fun OverlayRenderer(
             state = state,
             onDismiss = { viewModel.popOverlay() },
             onUpdateQty = { id, unitName, delta -> viewModel.updateCartItemQty(id, delta, unitName) },
+            onSetQty = { id, unitName, newQty -> viewModel.setCartItemQty(id, newQty, unitName) },
             onChangeUnit = { id, oldUnitName, newOption ->
                 viewModel.changeCartItemUnit(id, oldUnitName, newOption)
             },
@@ -1188,6 +1237,7 @@ private fun OverlayRenderer(
                 transfer = latestTransfer,
                 activeBranchId = state.activeBranchId,
                 isOwner = state.isDcManager,
+                canOverrideReceive = state.isOwner,
                 isSubmitting = state.isSubmittingAction,
                 storeSettings = state.storeSettings,
                 onFeedbackToast = { msg, ok -> viewModel.showToast(msg, if (ok) ToastType.SUCCESS else ToastType.ERROR) },
@@ -1288,6 +1338,7 @@ private fun OverlayRenderer(
                 po = latestPo,
                 activeBranchId = state.activeBranchId,
                 isOwner = state.isDcManager,
+                canOverrideReceive = state.isOwner,
                 isSubmitting = state.isSubmittingAction,
                 storeSettings = state.storeSettings,
                 onFeedbackToast = { msg, ok -> viewModel.showToast(msg, if (ok) ToastType.SUCCESS else ToastType.ERROR) },
@@ -1295,6 +1346,18 @@ private fun OverlayRenderer(
                 onDispatchFromDc = { poId -> viewModel.dispatchBranchPoFromDcStock(poId) },
                 onReject = { poId, reason -> viewModel.rejectPurchaseOrder(poId, reason) },
                 onReceive = { poId -> viewModel.receivePurchaseOrder(poId) },
+                onReceiveBkl = { poId, qtyMap, invNo, payStatus, paidAmt, dueDate, notes, closeNow ->
+                    viewModel.receivePurchaseOrder(
+                        poId = poId,
+                        receivedQtyByProduct = qtyMap,
+                        bklInvoiceNumber = invNo,
+                        paymentStatusInput = payStatus,
+                        paidAmountInput = paidAmt,
+                        dueDate = dueDate,
+                        receiptNotes = notes,
+                        closePoNow = closeNow
+                    )
+                },
                 onDismiss = { viewModel.popOverlay() }
             )
         }
@@ -1455,11 +1518,16 @@ private fun OverlayRenderer(
 
         is PosOverlay.DcBadStockModal -> DcBadStockModal(
             entries = state.dcBadStocks,
+            logs = state.dcBadStockLogs,
+            storeSettings = state.storeSettings,
             isLoading = state.isLoadingDcBadStocks,
             isSubmitting = state.isSubmittingAction,
             onRefresh = { viewModel.loadDcBadStocks() },
             onDispose = { badStockId, actionStatus, notes ->
                 viewModel.disposeDcBadStock(badStockId, actionStatus, notes)
+            },
+            onFeedbackToast = { msg, isErr ->
+                viewModel.showToast(msg, if (isErr) ToastType.ERROR else ToastType.SUCCESS)
             },
             onDismiss = { viewModel.popOverlay() }
         )

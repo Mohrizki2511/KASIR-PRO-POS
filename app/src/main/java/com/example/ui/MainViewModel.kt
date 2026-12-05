@@ -904,6 +904,59 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setCartItemQty(productId: String, requestedQty: Int, unitName: String = "") {
+        var warningMsg: String? = null
+        _uiState.update { curr ->
+            warningMsg = null
+            val target = curr.cartItems.firstOrNull {
+                it.product.id == productId &&
+                    (unitName.isBlank() || it.resolvedUnitName.equals(unitName, ignoreCase = true))
+            } ?: return@update curr
+            if (requestedQty <= 0) {
+                val nextItems = curr.cartItems.filterNot {
+                    it.product.id == productId && it.resolvedUnitName.equals(target.resolvedUnitName, ignoreCase = true)
+                }
+                val nextState = curr.copy(cartItems = nextItems)
+                if (nextState.selectedPaymentMethod != PaymentMethod.TUNAI && nextItems.isNotEmpty()) {
+                    nextState.copy(amountPaidText = nextState.cartGrandTotal.toLong().toString())
+                } else nextState
+            } else {
+                val otherBaseQty = curr.cartItems
+                    .filterNot {
+                        it.product.id == productId && it.resolvedUnitName.equals(target.resolvedUnitName, ignoreCase = true)
+                    }
+                    .filter { it.product.id == productId }
+                    .sumOf { it.baseQty }
+                val factor = target.resolvedConversionFactor.coerceAtLeast(1)
+                val maxAllowedUnitQty = ((target.product.stock - otherBaseQty).coerceAtLeast(0)) / factor
+                if (requestedQty > maxAllowedUnitQty) {
+                    warningMsg = "Stok maksimal $maxAllowedUnitQty ${target.resolvedUnitName} (stok dasar ${target.product.stock} ${target.product.unit})."
+                    if (maxAllowedUnitQty <= 0) return@update curr
+                    val clampedItems = curr.cartItems.map {
+                        if (it.product.id == productId && it.resolvedUnitName.equals(target.resolvedUnitName, ignoreCase = true)) {
+                            it.copy(qty = maxAllowedUnitQty)
+                        } else it
+                    }
+                    val nextState = curr.copy(cartItems = clampedItems)
+                    if (nextState.selectedPaymentMethod != PaymentMethod.TUNAI) {
+                        nextState.copy(amountPaidText = nextState.cartGrandTotal.toLong().toString())
+                    } else nextState
+                } else {
+                    val nextItems = curr.cartItems.map {
+                        if (it.product.id == productId && it.resolvedUnitName.equals(target.resolvedUnitName, ignoreCase = true)) {
+                            it.copy(qty = requestedQty)
+                        } else it
+                    }
+                    val nextState = curr.copy(cartItems = nextItems)
+                    if (nextState.selectedPaymentMethod != PaymentMethod.TUNAI) {
+                        nextState.copy(amountPaidText = nextState.cartGrandTotal.toLong().toString())
+                    } else nextState
+                }
+            }
+        }
+        warningMsg?.let { showToast(it, ToastType.WARNING) }
+    }
+
     fun changeCartItemUnit(productId: String, oldUnitName: String, newUnitOption: ProductUnitOption) {
         val targetUnit = newUnitOption.unitName.trim().ifBlank { "pcs" }
         val newFactor = newUnitOption.conversionFactor.coerceAtLeast(1)
@@ -1291,6 +1344,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     else -> null
                 }
 
+                var customersToCache: List<Customer>? = null
                 _uiState.update { curr ->
                     val updatedMap = res.updatedProducts.associateBy { it.id }
                     val newPosProducts = curr.posProducts.map { p -> updatedMap[p.id] ?: p }
@@ -1307,15 +1361,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     } else curr.customers
 
                     if (resolvedCustomerUpdate != null) {
-                        localStore.saveCachedCustomers(newCustomers)
+                        customersToCache = newCustomers
                     }
 
                     val nextTransactions = (listOf(finalTx) + curr.transactions)
                         .distinctBy { it.clientId ?: it.id }
-                    localStore.saveCachedTransactions(
-                        (listOf(finalTx) + localStore.getCachedTransactions())
-                            .distinctBy { it.clientId ?: it.id }
-                    )
 
                     val optimisticActiveShift = if (res.queuedOffline) {
                         localStore.getActiveShift() ?: curr.activeShift
@@ -1351,6 +1401,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         customers = newCustomers,
                         transactions = nextTransactions,
                         activeShift = optimisticActiveShift
+                    )
+                }
+
+                val snapshotCustomers = customersToCache
+                viewModelScope.launch(Dispatchers.IO) {
+                    if (snapshotCustomers != null) {
+                        localStore.saveCachedCustomers(snapshotCustomers)
+                    }
+                    localStore.saveCachedTransactions(
+                        (listOf(finalTx) + localStore.getCachedTransactions())
+                            .distinctBy { it.clientId ?: it.id }
                     )
                 }
 
@@ -2118,12 +2179,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun receivePurchaseOrder(poId: String) {
+    fun receivePurchaseOrder(
+        poId: String,
+        receivedQtyByProduct: Map<String, Int>? = null,
+        bklInvoiceNumber: String = "",
+        paymentStatusInput: String = "PAID",
+        paidAmountInput: Double = 0.0,
+        dueDate: String = "",
+        receiptNotes: String = "",
+        closePoNow: Boolean = false
+    ) {
         val state = _uiState.value
         viewModelScope.launch {
             _uiState.update { it.copy(isSubmittingAction = true) }
             try {
-                val updated = repository.receivePurchaseOrder(poId, isOnline = state.isOnline)
+                val updated = repository.receivePurchaseOrder(
+                    poId = poId,
+                    isOnline = state.isOnline,
+                    receivedQtyByProduct = receivedQtyByProduct,
+                    bklInvoiceNumber = bklInvoiceNumber,
+                    paymentStatusInput = paymentStatusInput,
+                    paidAmountInput = paidAmountInput,
+                    dueDate = dueDate,
+                    receiptNotes = receiptNotes,
+                    closePoNow = closePoNow
+                )
                 _uiState.update { curr ->
                     val nextList = curr.purchaseOrders.map { if (it.id == updated.id) updated else it }
                     val nextOverlays = curr.overlayStack.map { ov ->
@@ -2134,11 +2214,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     curr.copy(isSubmittingAction = false, purchaseOrders = nextList, overlayStack = nextOverlays)
                 }
                 val isBkl = updated.isBklPo || updated.poType.contains("BKL", ignoreCase = true)
-                showToast("Barang PO ${updated.poNumber} masuk ke stok ${updated.branchName}.", ToastType.SUCCESS)
+                val isPartial = updated.status.equals("PARTIAL_RECEIVED", ignoreCase = true)
+                val receivedNowQty = receivedQtyByProduct?.values?.sum() ?: updated.totalOrderedQty
+                showToast(
+                    if (isPartial) {
+                        "Penerimaan parsial PO BKL ${updated.poNumber} (+$receivedNowQty unit) tersimpan di ${updated.branchName}."
+                    } else {
+                        "Barang PO ${updated.poNumber} masuk ke stok ${updated.branchName}."
+                    },
+                    ToastType.SUCCESS
+                )
                 pushOverlay(
                     PosOverlay.DocumentPrintPromptModal(
-                        heading = if (isBkl) "Cetak Faktur Receipt PO BKL" else "Cetak Bukti Receipt PO",
-                        subtitle = "Penerimaan ${updated.poNumber} (${updated.totalOrderedQty} unit) di ${updated.branchName}",
+                        heading = if (isBkl) {
+                            if (isPartial) "Cetak Bukti Receipt Parsial BKL" else "Cetak Faktur Receipt PO BKL"
+                        } else {
+                            "Cetak Bukti Receipt PO"
+                        },
+                        subtitle = "Penerimaan ${updated.poNumber} ($receivedNowQty unit) di ${updated.branchName}",
                         targets = listOf(com.example.util.DocumentPrintTarget.PurchaseOrderDoc(updated))
                     )
                 )
@@ -2762,7 +2855,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(isLoadingDcBadStocks = true) }
             try {
                 val items = repository.getDcBadStocks(isOnline = state.isOnline)
-                _uiState.update { it.copy(dcBadStocks = items, isLoadingDcBadStocks = false) }
+                val logs = runCatching { repository.getDcBadStockLogs(isOnline = state.isOnline) }
+                    .getOrDefault(state.dcBadStockLogs)
+                _uiState.update {
+                    it.copy(
+                        dcBadStocks = items,
+                        dcBadStockLogs = logs,
+                        isLoadingDcBadStocks = false
+                    )
+                }
             } catch (e: ApiException) {
                 _uiState.update { it.copy(isLoadingDcBadStocks = false) }
                 if (!e.isNetworkError) showToast(e.message, ToastType.ERROR)
@@ -2781,14 +2882,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     notes = notes,
                     isOnline = state.isOnline
                 )
+                val refreshedLogs = runCatching { repository.getDcBadStockLogs(isOnline = state.isOnline) }
+                    .getOrDefault(_uiState.value.dcBadStockLogs)
                 _uiState.update { curr ->
                     curr.copy(
                         isSubmittingAction = false,
-                        dcBadStocks = curr.dcBadStocks.map { if (it.id == updated.id) updated else it }
+                        dcBadStocks = curr.dcBadStocks.map { if (it.id == updated.id) updated else it },
+                        dcBadStockLogs = refreshedLogs
                     )
                 }
-                val label = if (actionStatus == "CLAIMED_SUPPLIER") "Klaim Supplier" else "Musnahkan"
+                val isClaim = actionStatus.equals("CLAIMED_SUPPLIER", ignoreCase = true)
+                val label = if (isClaim) "Klaim Supplier" else "Musnahkan"
                 showToast("Bad Stock ${updated.productName} diproses ($label).", ToastType.SUCCESS)
+                pushOverlay(
+                    PosOverlay.DocumentPrintPromptModal(
+                        heading = if (isClaim) "Bukti Klaim Bad Stock Siap Dicetak" else "Berita Acara Pemusnahan Siap Dicetak",
+                        subtitle = "${updated.productName} (${updated.qty} ${updated.unit}) telah diproses sebagai $label.",
+                        targets = listOf(com.example.util.DocumentPrintTarget.BadStockDisposalDoc(updated))
+                    )
+                )
             } catch (e: ApiException) {
                 _uiState.update { it.copy(isSubmittingAction = false) }
                 showToast(e.message, ToastType.ERROR)
@@ -4918,7 +5030,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return (pendingLocal + fetched)
             .distinctBy { it.clientId ?: it.id }
             .filter { tx ->
-                val d = FormatUtils.toApiDateKey(tx.createdAt)
+                val d = tx.businessDate.trim().takeIf { it.length == 10 }
+                    ?: FormatUtils.toApiDateKey(tx.createdAt)
                 d.length != 10 || (d >= dateFrom && d <= dateTo)
             }
             .sortedByDescending { it.createdAt }
@@ -5303,10 +5416,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
 
-                val grossMarginPct = if (summary.totalRevenue > 0.0) {
-                    (summary.grossProfit / summary.totalRevenue) * 100.0
-                } else 0.0
+                val grossMarginPct = summary.grossMarginPercent
                 val grossMarginLabel = String.format(FormatUtils.localeId, "%.2f%%", grossMarginPct)
+                val hasPaymentDiff = kotlin.math.abs(summary.totalCollected - summary.totalRevenue) > 0.5 ||
+                    summary.totalDiscount > 0.5 || summary.totalTax > 0.5
+
+                val financialSummaryRows = buildList {
+                    add("Total Omzet (Qty x Harga Jual)" to FormatUtils.formatRupiah(summary.totalRevenue))
+                    add("Jumlah Transaksi" to "${summary.transactionCount}")
+                    add("Rata-rata Belanja" to FormatUtils.formatRupiah(summary.avgBasketSize))
+                    add("Total HPP Omset" to FormatUtils.formatRupiah(summary.totalCost))
+                    add("Laba Kotor / Margin" to FormatUtils.formatRupiah(summary.grossProfit))
+                    add("Margin (%)" to grossMarginLabel)
+                    add("Biaya Operasional (OPEX)" to FormatUtils.formatRupiah(summary.totalExpenses))
+                    add("Laba Bersih (Laba Kotor - OPEX)" to FormatUtils.formatRupiah(summary.netProfit))
+                    if (hasPaymentDiff) {
+                        if (summary.totalDiscount > 0.5) add("Info Diskon & Poin Nota" to FormatUtils.formatRupiah(summary.totalDiscount))
+                        if (summary.totalTax > 0.5) add("Info PPN Terkumpul" to FormatUtils.formatRupiah(summary.totalTax))
+                        add("Info Total Uang Masuk (Grand Total)" to FormatUtils.formatRupiah(summary.totalCollected))
+                    }
+                    add("Arus Kas Modal Stok (Non-OPEX)" to FormatUtils.formatRupiah(summary.totalStockSpend))
+                }
+
+                val financialTableRows = buildList {
+                    add(listOf(ExportCell("Total Omzet (Qty x Harga Jual)"), ExportCell(FormatUtils.formatRupiah(summary.totalRevenue), numericValue = summary.totalRevenue)))
+                    add(listOf(ExportCell("Jumlah Transaksi"), ExportCell("${summary.transactionCount}", numericValue = summary.transactionCount.toDouble())))
+                    add(listOf(ExportCell("Rata-rata Belanja"), ExportCell(FormatUtils.formatRupiah(summary.avgBasketSize), numericValue = summary.avgBasketSize)))
+                    add(listOf(ExportCell("Total HPP Omset"), ExportCell(FormatUtils.formatRupiah(summary.totalCost), numericValue = summary.totalCost)))
+                    add(listOf(ExportCell("Laba Kotor / Margin"), ExportCell(FormatUtils.formatRupiah(summary.grossProfit), numericValue = summary.grossProfit)))
+                    add(listOf(ExportCell("Margin (%)"), ExportCell(grossMarginLabel)))
+                    add(listOf(ExportCell("Biaya Operasional (OPEX)"), ExportCell(FormatUtils.formatRupiah(summary.totalExpenses), numericValue = summary.totalExpenses)))
+                    add(listOf(ExportCell("Laba Bersih (Laba Kotor - OPEX)", isBold = true), ExportCell(FormatUtils.formatRupiah(summary.netProfit), numericValue = summary.netProfit, isBold = true)))
+                    if (hasPaymentDiff) {
+                        if (summary.totalDiscount > 0.5) {
+                            add(listOf(ExportCell("Info Diskon & Poin Nota"), ExportCell(FormatUtils.formatRupiah(summary.totalDiscount), numericValue = summary.totalDiscount)))
+                        }
+                        if (summary.totalTax > 0.5) {
+                            add(listOf(ExportCell("Info PPN Terkumpul"), ExportCell(FormatUtils.formatRupiah(summary.totalTax), numericValue = summary.totalTax)))
+                        }
+                        add(listOf(ExportCell("Info Total Uang Masuk (Grand Total)"), ExportCell(FormatUtils.formatRupiah(summary.totalCollected), numericValue = summary.totalCollected)))
+                    }
+                    add(listOf(ExportCell("Arus Kas Modal Stok (Info Non-OPEX)"), ExportCell(FormatUtils.formatRupiah(summary.totalStockSpend), numericValue = summary.totalStockSpend)))
+                }
 
                 ExportReportDocument(
                     fileNamePrefix = "Laporan_Keuangan",
@@ -5314,17 +5465,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     storeName = storeName,
                     periodLabel = periodLabel,
                     generatedAt = generatedAt,
-                    summaryRows = listOf(
-                        "Total Omzet" to FormatUtils.formatRupiah(summary.totalRevenue),
-                        "Jumlah Transaksi" to "${summary.transactionCount}",
-                        "Rata-rata Belanja" to FormatUtils.formatRupiah(summary.avgBasketSize),
-                        "Total HPP (Barang Terjual)" to FormatUtils.formatRupiah(summary.totalCost),
-                        "Laba Kotor" to FormatUtils.formatRupiah(summary.grossProfit),
-                        "Gross Margin (%)" to grossMarginLabel,
-                        "Biaya Operasional (OPEX)" to FormatUtils.formatRupiah(summary.totalExpenses),
-                        "Laba Bersih (Laba Kotor - OPEX)" to FormatUtils.formatRupiah(summary.netProfit),
-                        "Arus Kas Modal Stok (Non-OPEX)" to FormatUtils.formatRupiah(summary.totalStockSpend)
-                    ),
+                    summaryRows = financialSummaryRows,
                     sections = buildList {
                         add(
                             ExportTableSection(
@@ -5332,17 +5473,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 headers = listOf("Komponen Keuangan", "Nilai"),
                                 columnWeights = listOf(2.2f, 1.5f),
                                 rightAlignedCols = setOf(1),
-                                rows = listOf(
-                                    listOf(ExportCell("Total Omzet"), ExportCell(FormatUtils.formatRupiah(summary.totalRevenue), numericValue = summary.totalRevenue)),
-                                    listOf(ExportCell("Jumlah Transaksi"), ExportCell("${summary.transactionCount}", numericValue = summary.transactionCount.toDouble())),
-                                    listOf(ExportCell("Rata-rata Belanja"), ExportCell(FormatUtils.formatRupiah(summary.avgBasketSize), numericValue = summary.avgBasketSize)),
-                                    listOf(ExportCell("Total HPP (Barang Terjual)"), ExportCell(FormatUtils.formatRupiah(summary.totalCost), numericValue = summary.totalCost)),
-                                    listOf(ExportCell("Laba Kotor"), ExportCell(FormatUtils.formatRupiah(summary.grossProfit), numericValue = summary.grossProfit)),
-                                    listOf(ExportCell("Gross Margin (%)"), ExportCell(grossMarginLabel)),
-                                    listOf(ExportCell("Biaya Operasional (OPEX)"), ExportCell(FormatUtils.formatRupiah(summary.totalExpenses), numericValue = summary.totalExpenses)),
-                                    listOf(ExportCell("Laba Bersih (Laba Kotor - OPEX)", isBold = true), ExportCell(FormatUtils.formatRupiah(summary.netProfit), numericValue = summary.netProfit, isBold = true)),
-                                    listOf(ExportCell("Arus Kas Modal Stok (Info Non-OPEX)"), ExportCell(FormatUtils.formatRupiah(summary.totalStockSpend), numericValue = summary.totalStockSpend))
-                                )
+                                rows = financialTableRows
                             )
                         )
                         if (summary.branchBreakdown.isNotEmpty()) {
@@ -5584,8 +5715,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             ExportReportType.DAILY_PERFORMANCE -> {
                 val txs = fetchAllTransactionsInRange(dateFrom, dateTo, state)
-                val completed = txs.filter { !it.status.equals("VOID", ignoreCase = true) }
-                val productCostMap = (state.catalogProducts + state.posProducts + localStore.getCachedProducts())
+                val completed = txs.filter { it.status.equals("COMPLETED", ignoreCase = true) || it.status.isBlank() }
+                val productCostMap = (localStore.getCachedProducts() + state.posProducts + state.catalogProducts)
+                    .filter { it.costPrice > 0.0 }
                     .associate { it.id to it.costPrice }
 
                 data class DailyPerfAgg(
@@ -5597,7 +5729,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 val dailyMap = sortedMapOf<String, DailyPerfAgg>()
                 completed.forEach { tx ->
-                    val rawKey = FormatUtils.toApiDateKey(tx.createdAt)
+                    val rawKey = tx.businessDate.trim().takeIf { it.length == 10 }
+                        ?: FormatUtils.toApiDateKey(tx.createdAt)
                     val dateKey = if (rawKey.length == 10) rawKey else "Tanpa Tanggal"
                     val agg = dailyMap.getOrPut(dateKey) { DailyPerfAgg(dateKey = dateKey) }
                     agg.receiptCount += 1

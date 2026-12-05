@@ -446,6 +446,7 @@ fun StockTransferDetailModal(
     transfer: StockTransfer,
     activeBranchId: String,
     isOwner: Boolean,
+    canOverrideReceive: Boolean = isOwner,
     isSubmitting: Boolean,
     storeSettings: StoreSettings = StoreSettings(),
     onFeedbackToast: (String, Boolean) -> Unit = { _, _ -> },
@@ -459,7 +460,7 @@ fun StockTransferDetailModal(
         "RECEIVED" -> Triple("SUDAH RECEIPT", NeonGreen, NeonGreenDim)
         else -> Triple("DIBATALKAN", DangerRed, DangerRedBg)
     }
-    val canReceive = transfer.status == "IN_TRANSIT" && (isOwner || transfer.targetBranchId == activeBranchId)
+    val canReceive = transfer.status == "IN_TRANSIT" && (canOverrideReceive || transfer.targetBranchId == activeBranchId)
     val canCancel = transfer.status == "IN_TRANSIT" && (isOwner || transfer.sourceBranchId == activeBranchId)
 
     KasirModalDialog(

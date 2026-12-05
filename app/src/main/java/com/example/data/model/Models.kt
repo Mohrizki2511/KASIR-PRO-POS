@@ -215,6 +215,7 @@ data class StockLog(
     val id: String = "",
     val branchId: String = "",
     val branchName: String = "",
+    val businessDate: String = "",
     val productId: String = "",
     val productName: String = "",
     val sku: String = "",
@@ -434,13 +435,19 @@ data class DashboardSummary(
     val totalExpenses: Double = 0.0,
     val totalStockSpend: Double = 0.0,
     val netProfit: Double = 0.0,
+    val totalCollected: Double = 0.0,
+    val totalDiscount: Double = 0.0,
+    val totalTax: Double = 0.0,
     val transactionCount: Int = 0,
     val avgBasketSize: Double = 0.0,
     val paymentBreakdown: List<PaymentBreakdownItem> = emptyList(),
     val topProducts: List<TopProductItem> = emptyList(),
     val lowStockProducts: List<Product> = emptyList(),
     val branchBreakdown: List<BranchPerformanceItem> = emptyList()
-)
+) {
+    val grossMarginPercent: Double
+        get() = if (totalRevenue > 0.0) (grossProfit / totalRevenue) * 100.0 else 0.0
+}
 
 data class CartItem(
     val product: Product,
@@ -1033,12 +1040,16 @@ data class PurchaseOrderItem(
     val minItemOrderQty: Int = 1,
     val suggestedQty: Int = 0,
     val orderedQty: Int = 0,
+    val receivedQty: Int = 0,
     val unitCostPrice: Double = 0.0,
     val estimatedSubtotal: Double = 0.0,
     val isBkl: Boolean = false,
     val isSkippedBelowMinor: Boolean = false,
     val skipReason: String = ""
-)
+) {
+    val remainingToReceiveQty: Int
+        get() = (orderedQty - receivedQty).coerceAtLeast(0)
+}
 
 data class PurchaseOrderItemInput(
     val productId: String,
@@ -1252,6 +1263,30 @@ data class DcBadStockEntry(
     val createdAt: String = "",
     val resolvedBy: String = "",
     val resolvedAt: String = ""
+)
+
+data class DcBadStockLog(
+    val id: String = "",
+    val dcBranchId: String = "",
+    val businessDate: String = "",
+    val badStockId: String = "",
+    val sourceBranchId: String = "",
+    val sourceBranchName: String = "",
+    val sourceReturnNumber: String = "",
+    val returnCode: String = "",
+    val productId: String = "",
+    val sku: String = "",
+    val productName: String = "",
+    val unit: String = "pcs",
+    val type: String = "BAD_IN", // BAD_IN | BAD_WRITE_OFF | BAD_CLAIM_SUPPLIER
+    val qtyChange: Int = 0,
+    val badStockBefore: Int = 0,
+    val badStockAfter: Int = 0,
+    val unitCostPrice: Double = 0.0,
+    val totalLossCost: Double = 0.0,
+    val notes: String = "",
+    val createdBy: String = "",
+    val createdAt: String = ""
 )
 
 data class BranchSkuActivationItem(

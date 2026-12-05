@@ -6,6 +6,7 @@ import com.example.data.model.BranchReturnItem
 import com.example.data.model.BranchStock
 import com.example.data.model.Customer
 import com.example.data.model.DcBadStockEntry
+import com.example.data.model.DcBadStockLog
 import com.example.data.model.DcMasterPo
 import com.example.data.model.DcMasterPoItem
 import com.example.data.model.Expense
@@ -303,6 +304,7 @@ object FirestoreMappers {
             id = d.str("id").ifBlank { doc.id },
             branchId = d.str("branchId"),
             branchName = d.str("branchName"),
+            businessDate = d.str("businessDate"),
             productId = d.str("productId"),
             productName = d.str("productName"),
             sku = d.str("sku"),
@@ -984,6 +986,7 @@ object FirestoreMappers {
                 put("minItemOrderQty", item.minItemOrderQty)
                 put("suggestedQty", item.suggestedQty)
                 put("orderedQty", item.orderedQty)
+                put("receivedQty", item.receivedQty)
                 put("unitCostPrice", item.unitCostPrice)
                 put("estimatedSubtotal", item.estimatedSubtotal)
                 put("isBkl", item.isBkl)
@@ -1023,6 +1026,7 @@ object FirestoreMappers {
                             minItemOrderQty = FormatUtils.parseIntSafe(obj.opt("minItemOrderQty")).coerceAtLeast(1),
                             suggestedQty = FormatUtils.parseIntSafe(obj.opt("suggestedQty")).coerceAtLeast(0),
                             orderedQty = orderedQty,
+                            receivedQty = FormatUtils.parseIntSafe(obj.opt("receivedQty")).coerceAtLeast(0),
                             unitCostPrice = unitCost,
                             estimatedSubtotal = sub,
                             isBkl = obj.optBoolean("isBkl", false),
@@ -1312,6 +1316,36 @@ object FirestoreMappers {
             createdAt = d.str("createdAt"),
             resolvedBy = d.str("resolvedBy"),
             resolvedAt = d.str("resolvedAt")
+        )
+    }
+
+    fun toDcBadStockLog(doc: DocumentSnapshot): DcBadStockLog {
+        val d = doc.data ?: emptyMap()
+        val qtyChange = d.intVal("qtyChange", 0)
+        val unitCost = d.dbl("unitCostPrice", 0.0)
+        val totalLoss = d.dbl("totalLossCost", kotlin.math.abs(qtyChange) * unitCost)
+        return DcBadStockLog(
+            id = d.str("id").ifBlank { doc.id },
+            dcBranchId = d.str("dcBranchId"),
+            businessDate = d.str("businessDate"),
+            badStockId = d.str("badStockId"),
+            sourceBranchId = d.str("sourceBranchId"),
+            sourceBranchName = d.str("sourceBranchName"),
+            sourceReturnNumber = d.str("sourceReturnNumber"),
+            returnCode = d.str("returnCode").uppercase(),
+            productId = d.str("productId"),
+            sku = d.str("sku"),
+            productName = d.str("productName"),
+            unit = d.str("unit", "pcs").ifBlank { "pcs" },
+            type = d.str("type", "BAD_IN").uppercase().ifBlank { "BAD_IN" },
+            qtyChange = qtyChange,
+            badStockBefore = d.intVal("badStockBefore", 0).coerceAtLeast(0),
+            badStockAfter = d.intVal("badStockAfter", 0).coerceAtLeast(0),
+            unitCostPrice = unitCost,
+            totalLossCost = totalLoss,
+            notes = d.str("notes"),
+            createdBy = d.str("createdBy"),
+            createdAt = d.str("createdAt")
         )
     }
 }
